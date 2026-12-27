@@ -2,3 +2,4 @@ target/
 *.sqlite*
 node_modules/
 dist/
+.angular/

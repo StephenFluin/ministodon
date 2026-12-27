@@ -1,57 +1,118 @@
 # Ministodon
 
-A small ActivityPub server for a handful of accounts that mostly publish. One Rust
-binary, one SQLite file, and a client-rendered Angular frontend.
+A small [ActivityPub](https://www.w3.org/TR/activitypub/) server for a handful of accounts
+that mostly publish. People on Mastodon and the rest of the fediverse can follow your
+accounts, see your posts, and like, boost and reply to them.
 
-It exists to replace a Mastodon server that needed about 1.1 GB of memory and four
-minutes to boot for four accounts. This runs in under 10 MB and starts instantly.
+It is one Rust binary with the web app built in, and one SQLite file. On a small VM it idles
+at about 10 MB of memory. A trimmed Mastodon 5 on the same machine (web, Sidekiq, streaming,
+Postgres and Redis) idled at about 1.1 GB.
 
-URLs follow Mastodon's layout (`/users/<name>`, `/users/<name>/statuses/<id>`), so an
-account imported with its signing key keeps its address and other servers see the
-same actor.
+**Status: early.** It runs one small server. It publishes well; it does not yet read. Check
+the limits below before you rely on it.
+
+## Is it for you?
+
+It fits if you want your own domain on the fediverse for yourself, a family, a project or an
+event, you mostly post, and you would rather not run Postgres, Redis and a job queue to do it.
+
+It does not fit yet if you want to:
+
+- **Read the fediverse here.** There is no home timeline and no way to follow other
+  accounts. Keep an account elsewhere for reading.
+- **Use a phone app.** Mastodon apps need OAuth sign-in, which is not built. You post from
+  the built-in web page or over the API.
+- **Run a community.** There is no sign-up, no moderation tools and no block lists. Accounts
+  are created by whoever runs the server.
+- **Edit or delete posts**, post to followers only, or send direct messages. Every post is
+  public and stays.
+
+If those matter, look at [GoToSocial](https://gotosocial.org/) (single binary, works with
+Mastodon apps) or [Mastodon](https://joinmastodon.org/) itself.
 
 ## What works
 
-- **Federation:** WebFinger, actor documents, outbox, post objects, NodeInfo. Inbox with
-  HTTP signature verification: follows are accepted, unfollows and account deletions
-  honoured. Signed delivery to followers' servers with a retry queue.
-- **Posting API (Mastodon-shaped):** access tokens, `verify_credentials`, media upload,
-  create and read statuses, threads, polls, account lookup, account posts, thread context.
-  Skydesk's Mastodon client works against it unchanged.
-- **Posts:** links, hashtags and mentions; up to four images or an MP4 with descriptions;
-  polls whose votes are tallied and pushed to followers; like, boost and reply counts.
-- **Frontend:** Angular, client-rendered, served by the same binary. Profile, post and
-  thread pages, and a compose page (sign in by pasting an access token). The server adds
-  title and link-preview tags to the page shell, so previews work without SSR.
-- **Accounts:** import an existing private key (PKCS#1 as Mastodon stores it, or PKCS#8).
-- **Rehearsal mode:** `MINISTODON_DELIVERY=off` queues outgoing activities without sending.
+- **Federation.** WebFinger, actors, outbox, NodeInfo. An inbox that checks HTTP signatures.
+  Follows are accepted automatically; unfollows and account deletions are honoured. Posts are
+  delivered to followers' servers with signed requests and a retry queue.
+- **Posts.** Links, hashtags and mentions. Up to four images (JPEG, PNG, GIF, WebP, AVIF) or
+  an MP4, with descriptions, 16 MB each. Threads. Polls, with votes tallied and pushed to
+  followers. Like, boost and reply counts.
+- **Web app.** Profile, post and thread pages, and a compose page. Sign in with a username
+  and password. One browser can be signed in to several accounts and switch between them.
+  Pages carry title and link-preview tags without server-side rendering.
+- **API.** The part of Mastodon's API a posting tool needs: `verify_credentials`, media
+  upload, create and read statuses (with `in_reply_to_id`, `media_ids`, `poll`), account
+  lookup and account statuses. Access tokens are made on the command line.
+- **Moving in.** An account can be created with an existing private key, so a server taking
+  over a domain keeps the identities other servers already trust.
+- **Rehearsal mode.** `MINISTODON_DELIVERY=off` queues outgoing activities without sending.
 
-Checked end to end against Mastodon 5.0.4 on 2026-12-27: a Mastodon account followed a
-Ministodon account, saw its thread, image and poll in the home timeline, and its like,
-boost, reply and poll vote came back as counts here.
+Checked against Mastodon 5.0.4 in December 2026: a Mastodon account followed a Ministodon
+account, saw its thread, image and poll in its home timeline, and its like, boost, reply and
+poll vote came back as counts here.
 
-## Not built yet
+## Install
 
-- Importing posts, followers and follows from a Mastodon backup. Accounts created on
-  Mastodon 4.5 or later have addresses like `/ap/users/<id>`, not `/users/<name>`; import
-  needs a per-account address for those.
-- Reading: following accounts, a home timeline, fetching profiles and threads on demand.
-- Boosting, liking, editing and deleting posts; profile fields, avatars and headers.
-- Sign-in other than an access token (OAuth, for phone apps).
-- Remote replies shown in threads (they are counted and stored, not displayed).
-
-## Run
+You need a Linux server with systemd, a domain pointing at it, and a reverse proxy that
+handles HTTPS. Download the release for your CPU from the
+[releases page](https://github.com/StephenFluin/ministodon/releases), unpack it, and:
 
 ```bash
-cd server
-MINISTODON_DOMAIN=social.example.com cargo run -- serve
-cargo run -- actor create alice "Alice"
-cargo run -- post alice "Hello"
-cargo test
-
-cd ../web && npm install && npx ng build   # then MINISTODON_WEB=web/dist/web/browser
+sudo ./install.sh example.social
 ```
 
-`ministodon` with no arguments lists every command. Deploy to joy with
-`deploy/deploy.sh`; on joy, `sudo ministodon ...` runs admin commands against the
-live database and `journalctl -t ministodon` shows logs.
+```bash
+sudo ministodon actor create alice "Alice Example"
+```
+
+```bash
+sudo ministodon password set alice
+```
+
+Then put HTTPS in front of port 11770. The full walk-through, with proxy configurations for
+Caddy, nginx and Apache, is in [docs/install.md](docs/install.md).
+
+**Choose the domain carefully.** It is part of every account's address and of every post's
+link. Changing it later means starting again with no followers.
+
+## Run it
+
+- [docs/install.md](docs/install.md): first install, proxy, first account.
+- [docs/maintain.md](docs/maintain.md): updates, backups and restore, logs, settings,
+  command reference, troubleshooting.
+- [docs/migrating.md](docs/migrating.md): taking over a domain from Mastodon.
+- [SECURITY.md](SECURITY.md): how sign-in and federation are protected, and how to report
+  a problem.
+
+## Build from source
+
+Needs Rust (stable) and Node 22.
+
+```bash
+cd web && npm ci && npx ng build
+```
+
+```bash
+cd server && cargo test && cargo build --release
+```
+
+The web app is compiled into the binary, so build it first. To work on the web app with
+live reload, run the server on port 11770 and `npx ng serve` in `web/` with a proxy to it,
+or set `MINISTODON_WEB=web/dist/web/browser` and rebuild the app as you go.
+
+`deploy/package.sh` builds a release tarball. `deploy/deploy.sh <ssh host>` builds and
+installs it on a server of yours.
+
+## How it is built
+
+- `server/`: Rust, [axum](https://github.com/tokio-rs/axum), SQLite through rusqlite.
+  `main.rs` holds storage, federation and the command line; `api.rs` the Mastodon-shaped
+  API and sign-in; `sig.rs` HTTP signatures; `text.rs` turning post text into HTML.
+- `web/`: Angular, client-rendered, no SSR. About 70 KB over the wire.
+- `deploy/`: the installer, systemd units, backup and update scripts, proxy examples.
+
+## License
+
+[AGPL-3.0-or-later](LICENSE). If you run a changed version for other people, the license
+asks you to offer them your source; the footer link in the web app is where to point it.

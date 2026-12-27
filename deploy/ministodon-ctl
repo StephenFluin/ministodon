@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Admin commands, run as the service user against the live database:
+#   sudo ministodon actor list
+set -euo pipefail
+set -a; . /etc/ministodon.env; set +a
+cd "$(dirname "$MINISTODON_DB")"
+exec runuser -u ministodon -- /usr/local/lib/ministodon/ministodon "$@"

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Daily copy of the database into <data>/backups, kept for 14 days. Uploads (the media
+# folder) are plain files that never change once written; copy that folder with your usual
+# file backup.
+set -euo pipefail
+set -a; . /etc/ministodon.env; set +a
+DIR=$(dirname "$MINISTODON_DB")/backups
+OUT="$DIR/ministodon-$(date -u +%Y%m%d-%H%M%S).sqlite"
+/usr/local/lib/ministodon/ministodon backup "$OUT" >/dev/null
+gzip "$OUT"
+find "$DIR" -name 'ministodon-*.sqlite.gz' -mtime +14 -delete
+echo "wrote $OUT.gz ($(du -h "$OUT.gz" | cut -f1))"

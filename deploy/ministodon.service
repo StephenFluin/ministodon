@@ -1,5 +1,6 @@
 [Unit]
 Description=Ministodon (small ActivityPub server)
+Documentation=https://github.com/StephenFluin/ministodon
 After=network-online.target
 Wants=network-online.target
 
@@ -7,21 +8,20 @@ Wants=network-online.target
 Type=simple
 User=ministodon
 Group=ministodon
-WorkingDirectory=/var/www/ministodon
-# MINISTODON_DOMAIN, MINISTODON_DB, MINISTODON_PORT
-EnvironmentFile=/var/www/ministodon/ministodon.env
-ExecStart=/var/www/ministodon/bin/ministodon serve
+EnvironmentFile=/etc/ministodon.env
+ExecStart=/usr/local/lib/ministodon/ministodon serve
 Restart=always
 RestartSec=2
 SyslogIdentifier=ministodon
 
+# It idles around 10 MB. The limits stop a bug from taking the machine down with it.
 MemoryHigh=100M
 MemoryMax=150M
 
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/www/ministodon/data
+ReadWritePaths=__DATA__
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

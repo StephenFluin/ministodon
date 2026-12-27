@@ -1,0 +1,4 @@
+# Caddy gets and renews the certificate itself. Replace example.social with your domain.
+example.social {
+	reverse_proxy 127.0.0.1:11770
+}

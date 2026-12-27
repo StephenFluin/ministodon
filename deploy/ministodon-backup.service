@@ -1,0 +1,8 @@
+[Unit]
+Description=Ministodon database backup
+
+[Service]
+Type=oneshot
+User=ministodon
+Group=ministodon
+ExecStart=/usr/local/lib/ministodon/ministodon-backup
