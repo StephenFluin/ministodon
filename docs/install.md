@@ -178,11 +178,11 @@ Then delete `/etc/systemd/system/ministodon*`, `/usr/local/lib/ministodon`,
 
 Ministodon can email an account's owner when a direct message or a reply to one of their
 posts arrives. It sends through [Resend](https://resend.com), from a domain you have
-verified there. Add to `/etc/ministodon.env` and restart:
+verified there. Add to `/etc/ministodon.env` and restart (keep the quotes: scripts read this file too):
 
 ```
 MINISTODON_RESEND_KEY=re_...
-MINISTODON_MAIL_FROM=Ministodon <ministodon@example.social>
+MINISTODON_MAIL_FROM="Ministodon <ministodon@example.social>"
 ```
 
 Each account then chooses its address under Account settings, or you set it with
