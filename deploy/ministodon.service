@@ -1,0 +1,33 @@
+[Unit]
+Description=Ministodon (small ActivityPub server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ministodon
+Group=ministodon
+WorkingDirectory=/var/www/ministodon
+# MINISTODON_DOMAIN, MINISTODON_DB, MINISTODON_PORT
+EnvironmentFile=/var/www/ministodon/ministodon.env
+ExecStart=/var/www/ministodon/bin/ministodon serve
+Restart=always
+RestartSec=2
+SyslogIdentifier=ministodon
+
+MemoryHigh=100M
+MemoryMax=150M
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/www/ministodon/data
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
