@@ -71,6 +71,8 @@ const MIGRATIONS: &[&str] = &[
 struct App {
     domain: String,
     media_dir: PathBuf,
+    /// The built Angular app. Without it only the API and federation endpoints answer.
+    web_dir: PathBuf,
     db: Mutex<Connection>,
     http: reqwest::Client,
 }
@@ -163,7 +165,8 @@ impl App {
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::limited(3))
             .build()?;
-        Ok(Arc::new(App { domain, media_dir, db: Mutex::new(db), http }))
+        let web_dir = PathBuf::from(std::env::var("MINISTODON_WEB").unwrap_or_else(|_| "web".into()));
+        Ok(Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http }))
     }
 
     fn base(&self) -> String {
@@ -657,62 +660,119 @@ async fn media_file(State(app): State<Arc<App>>, Path(file): Path<String>) -> Re
     ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=31536000, immutable".into())], bytes).into_response()
 }
 
-/// `/@name` and `/@name/<id>`: the addresses people share. Other servers asking for JSON get
-/// the ActivityPub object; browsers get a plain page until the Angular app replaces it.
-async fn profile_pages(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
-    let Some(rest) = uri.path().strip_prefix("/@") else { return not_found() };
+fn strip_tags(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.replace("</p><p>", " ").replace("<br>", " ").chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+/// Title and link-preview tags for a profile or post page. Crawlers and chat apps read these
+/// from the HTML without running the app's JavaScript.
+fn page_meta(app: &App, path: &str) -> Result<Option<String>> {
+    let Some(rest) = path.strip_prefix("/@") else { return Ok(None) };
     let (username, post_id) = match rest.split_once('/') {
         Some((u, id)) => (u, Some(id)),
         None => (rest, None),
     };
-    let wants_json = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("json"));
-    let Ok(Some(actor)) = app.local_actor(username) else { return not_found() };
-    let page = |title: &str, posts: &[Post]| -> Result<Response> {
-        let mut body = String::new();
-        for p in posts {
-            let images: String = app
-                .attachments(&p.id)?
-                .iter()
-                .map(|(_, file, _, alt)| format!(r#"<img src="{}" alt="{}" style="max-width:100%">"#, app.media_url(file), text::escape_html(alt)))
-                .collect();
-            let poll = match app.poll(&p.id)? {
-                Some(poll) => {
-                    let rows: String =
-                        poll.options.iter().zip(&poll.votes).map(|(o, v)| format!("<li>{} ({v})</li>", text::escape_html(o))).collect();
-                    format!("<ul>{rows}</ul>")
-                }
-                None => String::new(),
-            };
-            body.push_str(&format!(
-                r#"<article>{}{images}{poll}<p><a href="{}/@{}/{}"><time>{}</time></a></p></article><hr>"#,
-                p.content, app.base(), p.username, p.id, p.created_at
-            ));
-        }
-        let html = format!(
-            r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title></head><body style="font-family:system-ui;max-width:40rem;margin:2rem auto;padding:0 1rem"><h1>{} <small>@{}@{}</small></h1>{body}</body></html>"#,
-            text::escape_html(title),
-            text::escape_html(&actor.name),
-            actor.username,
-            app.domain
-        );
-        Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response())
-    };
-    let result = match post_id {
-        None if wants_json => Ok(ap(app.actor_json(&actor))),
-        None => app
-            .posts_where("p.actor_id = ?1 ORDER BY p.id DESC LIMIT 40", params![actor.id])
-            .and_then(|posts| page(&format!("{} (@{}@{})", actor.name, actor.username, app.domain), &posts)),
-        Some(id) => match app.post(id) {
-            Ok(Some(p)) if p.actor_id == actor.id && wants_json => app.object_json(&p).map(|mut o| {
-                o["@context"] = json!(AP_CONTEXT);
-                ap(o)
-            }),
-            Ok(Some(p)) if p.actor_id == actor.id => page(&format!("{} on {}", actor.name, app.domain), &[p]),
-            Ok(_) => Ok(not_found()),
-            Err(e) => Err(e),
+    let Some(actor) = app.local_actor(username)? else { return Ok(None) };
+    let handle = format!("@{}@{}", actor.username, app.domain);
+    let (title, description, image) = match post_id {
+        None => (format!("{} ({handle})", actor.name), format!("Posts from {} on {}", actor.name, app.domain), None),
+        Some(id) => match app.post(id)? {
+            Some(p) if p.actor_id == actor.id => {
+                let image = app.attachments(&p.id)?.into_iter().find(|a| a.2.starts_with("image/")).map(|a| app.media_url(&a.1));
+                (format!("{} ({handle})", actor.name), strip_tags(&p.content).chars().take(300).collect(), image)
+            }
+            _ => return Ok(None),
         },
     };
-    result.unwrap_or_else(failure)
+    let esc = text::escape_html;
+    let mut meta = format!(
+        r#"<title>{}</title><meta name="description" content="{}"><meta property="og:title" content="{}"><meta property="og:description" content="{}"><meta property="og:type" content="article"><meta property="og:url" content="{}{}">"#,
+        esc(&title), esc(&description), esc(&title), esc(&description), app.base(), esc(path)
+    );
+    if let Some(image) = image {
+        meta.push_str(&format!(r#"<meta property="og:image" content="{}"><meta name="twitter:card" content="summary_large_image">"#, esc(&image)));
+    }
+    Ok(Some(meta))
+}
+
+fn content_type(file: &str) -> &'static str {
+    match file.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Everything that is not an API or federation endpoint. Other servers asking `/@name` or
+/// `/@name/<id>` for JSON get the ActivityPub object. Browsers get the Angular app: its own
+/// files by name, and for any other address its `index.html`, which then routes in the browser.
+async fn web(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
+    let path = uri.path();
+    if ["/api/", "/users/", "/media/", "/.well-known/", "/nodeinfo/", "/inbox"].iter().any(|p| path.starts_with(p)) {
+        return not_found();
+    }
+    let wants_json = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("json"));
+    if let (true, Some(rest)) = (wants_json, path.strip_prefix("/@")) {
+        let (username, post_id) = match rest.split_once('/') {
+            Some((u, id)) => (u, Some(id)),
+            None => (rest, None),
+        };
+        let Ok(Some(actor)) = app.local_actor(username) else { return not_found() };
+        return match post_id.map(|id| app.post(id)) {
+            None => ap(app.actor_json(&actor)),
+            Some(Ok(Some(p))) if p.actor_id == actor.id => app
+                .object_json(&p)
+                .map(|mut o| {
+                    o["@context"] = json!(AP_CONTEXT);
+                    ap(o)
+                })
+                .unwrap_or_else(failure),
+            Some(Err(e)) => failure(e),
+            Some(Ok(_)) => not_found(),
+        };
+    }
+    // A file of the app: every path segment is a plain name, so it cannot leave the folder.
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let plain = |s: &&str| !s.is_empty() && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if segments.iter().all(plain) && segments.last().is_some_and(|s| s.contains('.')) {
+        return match tokio::fs::read(app.web_dir.join(segments.join("/"))).await {
+            // Built files carry a content hash in their name, so they never change.
+            Ok(bytes) => {
+                let hashed = segments.last().is_some_and(|s| s.matches(['-', '.']).count() >= 2 && !s.ends_with(".html"));
+                let cache = if hashed { "public, max-age=31536000, immutable" } else { "no-cache" };
+                ([(header::CONTENT_TYPE, content_type(segments.last().unwrap())), (header::CACHE_CONTROL, cache)], bytes).into_response()
+            }
+            Err(_) => not_found(),
+        };
+    }
+    let Ok(shell) = tokio::fs::read_to_string(app.web_dir.join("index.html")).await else { return not_found() };
+    let html = match page_meta(&app, path) {
+        Ok(Some(meta)) => match (shell.find("<title>"), shell.find("</title>")) {
+            (Some(a), Some(b)) if a < b => format!("{}{meta}{}", &shell[..a], &shell[b + "</title>".len()..]),
+            _ => shell,
+        },
+        Ok(None) => shell,
+        Err(e) => return failure(e),
+    };
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response()
 }
 
 async fn nodeinfo_links(State(app): State<Arc<App>>) -> Response {
@@ -982,7 +1042,11 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/v1/statuses", post(api::create_status))
         .route("/api/v1/statuses/{id}", get(api::get_status))
         .route("/api/v2/media", post(api::upload_media).layer(DefaultBodyLimit::max(api::MAX_UPLOAD + 64 * 1024)))
-        .fallback(get(profile_pages))
+        .route("/api/v1/directory", get(api::directory))
+        .route("/api/v1/accounts/lookup", get(api::lookup))
+        .route("/api/v1/accounts/{id}/statuses", get(api::account_statuses))
+        .route("/api/v1/statuses/{id}/context", get(api::context))
+        .fallback(get(web))
         .with_state(app.clone());
     tokio::spawn(delivery_worker(app.clone()));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
@@ -1011,6 +1075,7 @@ const USAGE: &str = "usage:
 
 environment: MINISTODON_DOMAIN (required), MINISTODON_DB (default ministodon.sqlite),
   MINISTODON_MEDIA (default: media/ beside the database), MINISTODON_PORT (default 11770),
+  MINISTODON_WEB (the built Angular app, default web/),
   MINISTODON_DELIVERY=off to queue outgoing activities without sending them";
 
 fn need_actor(app: &App, username: &str) -> Result<LocalActor> {
@@ -1138,7 +1203,7 @@ pub(crate) mod tests {
         migrate(&db).unwrap();
         let media_dir = std::env::temp_dir().join(format!("ministodon-test-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&media_dir).unwrap();
-        let app = Arc::new(App { domain: "mini.test".into(), media_dir, db: Mutex::new(db), http: reqwest::Client::new() });
+        let app = Arc::new(App { domain: "mini.test".into(), web_dir: media_dir.join("web"), media_dir, db: Mutex::new(db), http: reqwest::Client::new() });
         let key = sig::generate_key().unwrap();
         app.db
             .lock()
@@ -1258,6 +1323,39 @@ pub(crate) mod tests {
         let closed = app.object_json(&post).unwrap();
         assert!(closed["closed"].is_string());
         assert_eq!(closed["oneOf"][0]["replies"]["totalItems"], 0);
+    }
+
+    #[tokio::test]
+    async fn pages_get_preview_tags_and_only_the_apps_own_files_are_served() {
+        let (app, alice) = test_app();
+        std::fs::create_dir_all(&app.web_dir).unwrap();
+        std::fs::write(app.web_dir.join("index.html"), "<html><head><title>Ministodon</title></head><body></body></html>").unwrap();
+        std::fs::write(app.web_dir.join("main-ABC123.js"), "console.log(1)").unwrap();
+        std::fs::write(app.media_dir.join("secret.txt"), "outside the app folder").unwrap();
+        let (post, _) = app.publish(&alice, NewPost { text: "Tom & \"Jerry\" <3".into(), ..Default::default() }).await.unwrap();
+        let fetch = |path: String, accept: &'static str| {
+            let app = app.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::ACCEPT, accept.parse().unwrap());
+                let res = web(State(app), path.parse().unwrap(), headers).await;
+                let status = res.status();
+                (status, String::from_utf8_lossy(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).to_string())
+            }
+        };
+        let (_, page) = fetch(format!("/@alice/{}", post.id), "text/html").await;
+        assert!(page.contains(r#"<meta property="og:description" content="Tom &amp; &quot;Jerry&quot; &lt;3">"#), "{page}");
+        assert!(!page.contains("<title>Ministodon</title>"));
+        let (_, json_body) = fetch(format!("/@alice/{}", post.id), "application/activity+json").await;
+        assert_eq!(serde_json::from_str::<Value>(&json_body).unwrap()["type"], "Note");
+        assert!(fetch("/compose".into(), "text/html").await.1.contains("<title>Ministodon</title>"));
+        assert_eq!(fetch("/main-ABC123.js".into(), "*/*").await.1, "console.log(1)");
+        for outside in ["/../secret.txt", "/..%2Fsecret.txt", "/.hidden.js", "/api/v1/nothing", "/missing.js"] {
+            let (status, body) = fetch(outside.into(), "*/*").await;
+            assert!(status == StatusCode::NOT_FOUND || !body.contains("outside"), "{outside} leaked: {status} {body}");
+            assert!(!body.contains("outside the app folder"));
+        }
+        assert_eq!(fetch("/api/v1/nothing".into(), "text/html").await.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

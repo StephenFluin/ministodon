@@ -4,7 +4,8 @@
 
 use crate::{failure, new_id, now, sha256_hex, App, LocalActor, NewPost, Post};
 use anyhow::Result;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
+use std::collections::HashMap;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rusqlite::{params, OptionalExtension};
@@ -270,6 +271,86 @@ pub async fn get_status(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
     }
 }
 
+/// Every account on this server, for the front page.
+pub async fn directory(State(app): State<Arc<App>>) -> Response {
+    let list = || -> Result<Vec<Value>> {
+        let ids: Vec<i64> = {
+            let db = app.db.lock().unwrap();
+            let mut q = db.prepare("SELECT id FROM actors ORDER BY id")?;
+            let rows = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(actor) = app.actor_where("id = ?1", params![id])? {
+                out.push(account_entity(&app, &actor)?);
+            }
+        }
+        Ok(out)
+    };
+    list().map(|l| axum::Json(l).into_response()).unwrap_or_else(failure)
+}
+
+pub async fn lookup(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let acct = q.get("acct").map(String::as_str).unwrap_or("");
+    let username = match acct.trim_start_matches('@').split_once('@') {
+        Some((name, domain)) if domain.eq_ignore_ascii_case(&app.domain) => name,
+        Some(_) => return error(StatusCode::NOT_FOUND, "Record not found"),
+        None => acct.trim_start_matches('@'),
+    };
+    match app.local_actor(username) {
+        Ok(Some(actor)) => account_entity(&app, &actor).map(|a| axum::Json(a).into_response()).unwrap_or_else(failure),
+        Ok(None) => error(StatusCode::NOT_FOUND, "Record not found"),
+        Err(e) => failure(e),
+    }
+}
+
+/// An account's posts, newest first. `max_id` pages back through older ones.
+pub async fn account_statuses(State(app): State<Arc<App>>, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let limit = q.get("limit").and_then(|l| l.parse::<i64>().ok()).unwrap_or(20).clamp(1, 40);
+    let max_id = q.get("max_id").cloned().unwrap_or_else(|| "~".into());
+    let list = || -> Result<Vec<Value>> {
+        let posts = app.posts_where("p.actor_id = ?1 AND p.id < ?2 ORDER BY p.id DESC LIMIT ?3", params![id.parse::<i64>().unwrap_or(-1), max_id, limit])?;
+        posts.iter().map(|p| status_entity(&app, p)).collect()
+    };
+    list().map(|l| axum::Json(l).into_response()).unwrap_or_else(failure)
+}
+
+/// The rest of a post's thread on this server: what it replies to, and what replies to it.
+pub async fn context(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    let build = || -> Result<Option<Value>> {
+        let Some(post) = app.post(&id)? else { return Ok(None) };
+        let mut ancestors = Vec::new();
+        let mut parent = post.in_reply_to.as_deref().and_then(|uri| app.local_post_id(uri));
+        while let Some(parent_id) = parent.take() {
+            let Some(p) = app.post(&parent_id)? else { break };
+            parent = p.in_reply_to.as_deref().and_then(|uri| app.local_post_id(uri));
+            ancestors.insert(0, status_entity(&app, &p)?);
+            if ancestors.len() >= 100 {
+                break;
+            }
+        }
+        let mut descendants = Vec::new();
+        let mut frontier = vec![app.post_uri(&post.username, &post.id)];
+        while let Some(uri) = frontier.pop() {
+            for child in app.posts_where("p.in_reply_to = ?1 ORDER BY p.id", params![uri])? {
+                frontier.push(app.post_uri(&child.username, &child.id));
+                descendants.push(status_entity(&app, &child)?);
+            }
+            if descendants.len() >= 100 {
+                break;
+            }
+        }
+        descendants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        Ok(Some(json!({ "ancestors": ancestors, "descendants": descendants })))
+    };
+    match build() {
+        Ok(Some(context)) => axum::Json(context).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, "Record not found"),
+        Err(e) => failure(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +406,35 @@ mod tests {
         assert_eq!(reply["poll"]["expired"], false);
         let me = account_entity(&app, &alice).unwrap();
         assert_eq!((&me["acct"], &me["statuses_count"], &me["followers_count"]), (&json!("alice"), &json!(2), &json!(0)));
+    }
+
+    #[tokio::test]
+    async fn a_thread_reads_back_in_order_from_any_post_in_it() {
+        let (app, alice) = test_app();
+        let mut ids = Vec::new();
+        for n in 1..=3 {
+            let new = NewPost { text: format!("part {n}"), in_reply_to_id: ids.last().cloned(), ..Default::default() };
+            ids.push(app.publish(&alice, new).await.unwrap().0.id);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let res = context(State(app.clone()), Path(ids[1].clone())).await;
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let ctx: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ctx["ancestors"].as_array().unwrap().iter().map(|s| s["id"].clone()).collect::<Vec<_>>(), vec![json!(ids[0])]);
+        assert_eq!(ctx["descendants"].as_array().unwrap().iter().map(|s| s["id"].clone()).collect::<Vec<_>>(), vec![json!(ids[2])]);
+
+        let page = |max: Option<String>| {
+            let app = app.clone();
+            let actor = alice.id.to_string();
+            async move {
+                let mut q = HashMap::from([("limit".to_string(), "2".to_string())]);
+                q.extend(max.map(|m| ("max_id".to_string(), m)));
+                let res = account_statuses(State(app), Path(actor), Query(q)).await;
+                let list: Vec<Value> = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+                list.iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(page(None).await, vec![ids[2].clone(), ids[1].clone()]);
+        assert_eq!(page(Some(ids[1].clone())).await, vec![ids[0].clone()]);
     }
 }

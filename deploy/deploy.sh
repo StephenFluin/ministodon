@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Builds the server here and installs it on joy (joy's shared CPU is too slow to compile on).
+# Builds the server and the Angular app here and installs both on joy (joy's shared CPU is
+# too slow to compile on).
 #   deploy/deploy.sh [domain]     domain is only needed for the first install
 set -euo pipefail
 cd "$(dirname "$0")/.."
 HOST=${MINISTODON_HOST:-joy.fluin.io}
 (cd server && cargo build --release)
+(cd web && npm ci --silent --no-audit --no-fund && npx ng build)
 scp -q server/target/release/ministodon deploy/ministodon.service deploy/apache.conf "$HOST:/tmp/"
+rsync -a --delete web/dist/web/browser/ "$HOST:/tmp/ministodon-web/"
 ssh "$HOST" "sudo -n bash -s -- ${1:-}" <<'REMOTE'
 set -euo pipefail
 ROOT=/www/ministodon
@@ -18,7 +21,9 @@ if [ ! -f "$ROOT/ministodon.env" ]; then
   [ -n "${1:-}" ] || { echo "first install needs a domain" >&2; exit 1; }
   printf 'MINISTODON_DOMAIN=%s\nMINISTODON_DB=/www/ministodon/data/ministodon.sqlite\nMINISTODON_PORT=11770\n' "$1" >"$ROOT/ministodon.env"
 fi
+grep -q '^MINISTODON_WEB=' "$ROOT/ministodon.env" || echo 'MINISTODON_WEB=/www/ministodon/web' >>"$ROOT/ministodon.env"
 . "$ROOT/ministodon.env"
+rsync -a --delete --chown=root:root /tmp/ministodon-web/ "$ROOT/web/"
 install -m 0755 /tmp/ministodon "$ROOT/bin/ministodon.new" && mv "$ROOT/bin/ministodon.new" "$ROOT/bin/ministodon"
 install -m 0644 /tmp/ministodon.service /etc/systemd/system/ministodon.service
 # Admin commands run as the service user against the same database.
@@ -39,5 +44,5 @@ systemctl enable -q ministodon
 systemctl restart ministodon
 sleep 1
 curl -fsS -m 5 http://127.0.0.1:11770/health && echo " $MINISTODON_DOMAIN is up"
-rm -f /tmp/ministodon /tmp/ministodon.service /tmp/apache.conf
+rm -rf /tmp/ministodon /tmp/ministodon.service /tmp/apache.conf /tmp/ministodon-web
 REMOTE

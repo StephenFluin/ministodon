@@ -1,0 +1,72 @@
+import { ChangeDetectionStrategy, Component, effect, inject, input, signal } from '@angular/core';
+import { Account, Api, Status } from '../api';
+import { StatusCard } from '../status-card';
+
+@Component({
+  imports: [StatusCard],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    @if (error()) {
+      <p class="error" role="alert">{{ error() }}</p>
+    } @else if (account(); as a) {
+      <h1>
+        {{ a.display_name }}
+        <small class="muted">&#64;{{ a.username }}&#64;{{ host }}</small>
+      </h1>
+      <p class="muted">{{ a.statuses_count }} posts · {{ a.followers_count }} followers</p>
+      @for (s of posts(); track s.id) {
+        <app-status-card [status]="s" />
+      } @empty {
+        <p class="muted">Nothing posted yet.</p>
+      }
+      @if (more()) {
+        <button type="button" (click)="loadMore()" [disabled]="loading()">{{ loading() ? 'Loading…' : 'Older posts' }}</button>
+      }
+    } @else {
+      <p class="muted">Loading…</p>
+    }
+  `,
+})
+export class ProfilePage {
+  private readonly api = inject(Api);
+  protected readonly host = location.host;
+  readonly user = input.required<string>();
+
+  protected readonly account = signal<Account | null>(null);
+  protected readonly posts = signal<Status[]>([]);
+  protected readonly more = signal(false);
+  protected readonly loading = signal(false);
+  protected readonly error = signal('');
+
+  constructor() {
+    effect(() => {
+      const username = this.user();
+      this.account.set(null);
+      this.posts.set([]);
+      this.error.set('');
+      this.api
+        .lookup(username)
+        .then((account) => {
+          this.account.set(account);
+          document.title = `${account.display_name} (@${account.username}@${this.host})`;
+          return this.loadMore();
+        })
+        .catch((e: Error) => this.error.set(e.message === 'Record not found' ? `There is no account named ${username} here.` : e.message));
+    });
+  }
+
+  protected async loadMore(): Promise<void> {
+    const account = this.account();
+    if (!account) return;
+    this.loading.set(true);
+    try {
+      const page = await this.api.statuses(account.id, this.posts().at(-1)?.id);
+      this.posts.update((have) => [...have, ...page]);
+      this.more.set(page.length === 20);
+    } catch (e) {
+      this.error.set((e as Error).message);
+    } finally {
+      this.loading.set(false);
+    }
+  }
+}
