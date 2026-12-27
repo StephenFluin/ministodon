@@ -1,9 +1,11 @@
 import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { Router } from '@angular/router';
-import { AdminAccount, AdminOverview, Api, ApiError } from '../api';
+import { DatePipe } from '@angular/common';
+import { AdminAccount, AdminOverview, Api, ApiError, FailingServer } from '../api';
 
 /** What the command line does, for admin accounts: accounts, sign-in, tokens, followers, deliveries. */
 @Component({
+  imports: [DatePipe],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <h1>Admin</h1>
@@ -116,13 +118,29 @@ import { AdminAccount, AdminOverview, Api, ApiError } from '../api';
 
       <h2>Deliveries</h2>
       <p>{{ d.queue.waiting }} waiting to be sent.</p>
-      @for (q of d.queue.problems; track $index) {
-        <p class="line small">
-          <span>{{ q.inbox }}</span>
-          <span class="muted">{{ q.gave_up ? 'gave up' : 'retrying' }} after {{ q.attempts }} · {{ q.result }}</span>
-        </p>
+      @for (q of d.queue.servers; track q.host) {
+        <section class="card">
+          <header>
+            <span>
+              <strong>{{ q.host }}</strong>
+              <span class="muted small"> · {{ q.followers }} {{ q.followers === 1 ? 'follower' : 'followers' }} there</span>
+            </span>
+            <button type="button" [disabled]="busy()" (click)="forget(q)">Forget this server</button>
+          </header>
+          <p>{{ q.reason }}</p>
+          <p class="small">
+            @if (q.waiting) {
+              {{ q.what }} waiting@if (q.since) { since {{ q.since | date: 'MMM d, h:mm a' }}}.
+              Tried {{ q.attempts }} of {{ q.max_attempts }} times@if (q.next_try) {, next try {{ q.next_try | date: 'MMM d, h:mm a' }}}.
+            }
+            @if (q.gave_up) {
+              Gave up on {{ q.gave_up }} in the last week.
+            }
+          </p>
+          <p class="muted small">{{ q.detail }}</p>
+        </section>
       } @empty {
-        <p class="muted small">No failed or retrying deliveries.</p>
+        <p class="muted small">No failing deliveries.</p>
       }
     }
   `,
@@ -168,6 +186,12 @@ export class AdminPage {
     } finally {
       this.busy.set(false);
     }
+  }
+
+  protected async forget(q: FailingServer): Promise<void> {
+    const people = q.followers === 1 ? '1 follower' : `${q.followers} followers`;
+    if (!confirm(`Stop sending to ${q.host} and remove ${people} on it?`)) return;
+    await this.run('forget_server', null, { host: q.host }, `Stopped sending to ${q.host}`);
   }
 
   protected async createToken(account: AdminAccount, label: HTMLInputElement): Promise<void> {

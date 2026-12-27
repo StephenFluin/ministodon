@@ -39,13 +39,32 @@ export interface AdminAccount {
   web_sessions: number;
 }
 
+/** A server that deliveries are failing to. */
+export interface FailingServer {
+  host: string;
+  /** Still being retried, and given up on in the last week. */
+  waiting: number;
+  gave_up: number;
+  attempts: number;
+  max_attempts: number;
+  /** When the oldest of them was queued. */
+  since: string | null;
+  next_try: string | null;
+  /** What is waiting, e.g. "2 posts, 1 boost". */
+  what: string;
+  reason: string;
+  /** The raw error. */
+  detail: string;
+  followers: number;
+}
+
 export interface AdminOverview {
   version: string;
   domain: string;
   google: boolean;
   delivery: boolean;
   accounts: AdminAccount[];
-  queue: { waiting: number; problems: { inbox: string; attempts: number; gave_up: boolean; result: string }[] };
+  queue: { waiting: number; servers: FailingServer[] };
 }
 
 export interface Media {

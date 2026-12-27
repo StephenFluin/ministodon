@@ -30,7 +30,7 @@ use std::time::Duration;
 const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 const AP_JSON: &str = "application/activity+json";
 const AP_CONTEXT: &str = "https://www.w3.org/ns/activitystreams";
-const MAX_ATTEMPTS: i64 = 10;
+pub(crate) const MAX_ATTEMPTS: i64 = 10;
 
 /// Schema changes, applied in order. Append only: `PRAGMA user_version` records how many ran.
 const MIGRATIONS: &[&str] = &[
@@ -111,6 +111,8 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE reactions (
        actor_id INTEGER NOT NULL, post_uri TEXT NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL,
        activity_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (actor_id, post_uri, kind));",
+    // When a delivery was queued, so the admin page can say how long it has been waiting.
+    "ALTER TABLE deliveries ADD COLUMN created_at INTEGER;",
 ];
 
 struct App {
@@ -492,8 +494,8 @@ impl App {
 
     fn enqueue(&self, actor_id: i64, inbox: &str, body: &Value) -> Result<()> {
         self.db.lock().unwrap().execute(
-            "INSERT INTO deliveries (actor_id, inbox, body) VALUES (?1, ?2, ?3)",
-            params![actor_id, inbox, body.to_string()],
+            "INSERT INTO deliveries (actor_id, inbox, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![actor_id, inbox, body.to_string(), unix()],
         )?;
         Ok(())
     }

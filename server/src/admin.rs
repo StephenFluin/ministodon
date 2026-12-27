@@ -298,21 +298,15 @@ fn overview_json(app: &App) -> Result<Value> {
             "web_sessions": db.query_row("SELECT count(*) FROM tokens WHERE actor_id = ?1 AND label = 'web session'", params![id], |r| r.get::<_, i64>(0))?,
         }));
     }
-    let mut q = db.prepare(
-        "SELECT inbox, attempts, done, coalesce(last_result, '') FROM deliveries
-         WHERE done = 0 OR last_result NOT LIKE '2%' ORDER BY id DESC LIMIT 50",
-    )?;
-    let queue: Vec<Value> = q
-        .query_map([], |r| Ok(json!({ "inbox": r.get::<_, String>(0)?, "attempts": r.get::<_, i64>(1)?, "gave_up": r.get::<_, bool>(2)?, "result": r.get::<_, String>(3)? })))?
-        .collect::<rusqlite::Result<_>>()?;
     let waiting: i64 = db.query_row("SELECT count(*) FROM deliveries WHERE done = 0", [], |r| r.get(0))?;
+    let servers = delivery_problems(&db)?;
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "domain": app.domain,
         "google": app.google.is_some(),
         "delivery": std::env::var("MINISTODON_DELIVERY").map(|v| v != "off").unwrap_or(true),
         "accounts": accounts,
-        "queue": { "waiting": waiting, "problems": queue },
+        "queue": { "waiting": waiting, "servers": servers },
     }))
 }
 
@@ -339,12 +333,150 @@ pub async fn followers(State(app): State<Arc<App>>, headers: HeaderMap, Query(q)
     list().map(|v| axum::Json(v).into_response()).unwrap_or_else(failure)
 }
 
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| url.to_string())
+}
+
+/// Why a delivery failed, for a person: what is wrong with the other server.
+fn plain_reason(result: &str) -> &'static str {
+    let r = result.to_lowercase();
+    if r.contains("dns error") || r.contains("name does not resolve") || r.contains("failed to lookup") {
+        "This server's address no longer exists. It has probably shut down."
+    } else if r.contains("timed out") {
+        "This server does not answer. It may be down or overloaded."
+    } else if r.contains("certificate") || r.contains("tls") || r.contains("ssl") {
+        "This server's security certificate is broken."
+    } else if r.contains("connect") {
+        "This server refuses connections. It may be down."
+    } else if r.starts_with("429") {
+        "This server says it is getting too many requests."
+    } else if r.starts_with("410") || r.starts_with("404") {
+        "This server says the account is gone."
+    } else if r.starts_with("401") || r.starts_with("403") {
+        "This server refuses what we send. It may block this server."
+    } else if r.starts_with('4') {
+        "This server rejected what we sent."
+    } else if r.starts_with('5') {
+        "This server reports an error on its side."
+    } else if r.is_empty() {
+        "Not tried yet."
+    } else {
+        "Sending failed."
+    }
+}
+
+/// What an activity is, in a word or two.
+fn what(body: &str) -> &'static str {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    let direct = !v["to"].as_array().is_some_and(|to| to.iter().any(|t| t == crate::PUBLIC)) && !v["cc"].as_array().is_some_and(|cc| cc.iter().any(|t| t == crate::PUBLIC));
+    match v["type"].as_str().unwrap_or("") {
+        "Create" if direct => "message",
+        "Create" => "post",
+        "Update" => "post update",
+        "Delete" => "deletion",
+        "Announce" => "boost",
+        "Like" => "like",
+        "Follow" => "follow request",
+        "Accept" => "follow approval",
+        "Undo" => "undo",
+        _ => "activity",
+    }
+}
+
+/// Servers that deliveries are failing to: what is waiting, since when, when the next try
+/// is, why it fails, and how many followers are there. Gave-up deliveries count for a week.
+fn delivery_problems(db: &rusqlite::Connection) -> Result<Vec<Value>> {
+    struct Server {
+        waiting: i64,
+        gave_up: i64,
+        attempts: i64,
+        since: i64,
+        next_try: i64,
+        result: String,
+        kinds: Vec<(&'static str, i64)>,
+    }
+    let mut q = db.prepare(
+        "SELECT inbox, attempts, done, coalesce(last_result, ''), next_attempt_at, coalesce(created_at, 0), body FROM deliveries
+         WHERE (done = 0 AND attempts > 0) OR (done = 1 AND last_result NOT LIKE '2%' AND next_attempt_at > ?1) ORDER BY id LIMIT 2000",
+    )?;
+    let rows: Vec<(String, i64, bool, String, i64, i64, String)> =
+        q.query_map(params![unix() - 7 * 86_400], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut servers: Vec<(String, Server)> = Vec::new();
+    for (inbox, attempts, done, result, next, created, body) in rows {
+        let host = host_of(&inbox);
+        let at = match servers.iter().position(|(h, _)| *h == host) {
+            Some(at) => at,
+            None => {
+                servers.push((host, Server { waiting: 0, gave_up: 0, attempts: 0, since: 0, next_try: 0, result: String::new(), kinds: Vec::new() }));
+                servers.len() - 1
+            }
+        };
+        let s = &mut servers[at].1;
+        // Older rows carry no queue time: the activity's own date is close enough.
+        let created = if created > 0 {
+            created
+        } else {
+            serde_json::from_str::<Value>(&body).ok().and_then(|v| v["published"].as_str().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())).map(|t| t.timestamp()).unwrap_or(0)
+        };
+        if created > 0 && (s.since == 0 || created < s.since) {
+            s.since = created;
+        }
+        if done {
+            s.gave_up += 1;
+        } else {
+            s.waiting += 1;
+            s.attempts = s.attempts.max(attempts);
+            if s.next_try == 0 || next < s.next_try {
+                s.next_try = next;
+            }
+            let kind = what(&body);
+            match s.kinds.iter_mut().find(|(k, _)| *k == kind) {
+                Some(found) => found.1 += 1,
+                None => s.kinds.push((kind, 1)),
+            }
+        }
+        s.result = result;
+    }
+    let mut out = Vec::new();
+    for (host, s) in servers {
+        let followers: i64 = db.query_row(
+            "SELECT count(*) FROM followers WHERE inbox LIKE ?1 ESCAPE '\\'",
+            params![format!("https://{}/%", host.replace('\\', "").replace('%', "\\%").replace('_', "\\_"))],
+            |r| r.get(0),
+        )?;
+        let kinds: Vec<String> = s.kinds.iter().map(|(k, n)| if *n == 1 { format!("1 {k}") } else { format!("{n} {k}s") }).collect();
+        out.push(json!({
+            "host": host, "waiting": s.waiting, "gave_up": s.gave_up, "attempts": s.attempts, "max_attempts": crate::MAX_ATTEMPTS,
+            "since": if s.since > 0 { json!(crate::iso(s.since)) } else { Value::Null },
+            "next_try": if s.waiting > 0 && s.next_try > 0 { json!(crate::iso(s.next_try)) } else { Value::Null },
+            "what": kinds.join(", "), "reason": plain_reason(&s.result), "detail": s.result, "followers": followers,
+        }));
+    }
+    Ok(out)
+}
+
+/// Stops sending to a server that is gone: drops what is queued for it and removes the
+/// followers there, so new posts are no longer sent to it. Returns how many of each.
+fn forget_server(app: &App, host: &str) -> Result<Value> {
+    if host.is_empty() || host.contains(['/', '%', '_', ' ']) || !host.contains('.') {
+        bail!("that is not a server name");
+    }
+    let like = format!("https://{host}/%");
+    let db = app.db.lock().unwrap();
+    let dropped = db.execute("UPDATE deliveries SET done = 1, last_result = 'stopped by an admin' WHERE done = 0 AND inbox LIKE ?1", params![like])?;
+    let followers = db.execute("DELETE FROM followers WHERE inbox LIKE ?1", params![like])?;
+    Ok(json!({ "dropped": dropped, "followers": followers }))
+}
+
 fn act(app: &App, me: &crate::LocalActor, req: &Value) -> Result<Value> {
     let text = |key: &str| req[key].as_str().map(str::trim).filter(|v| !v.is_empty()).with_context(|| format!("missing {key}"));
     let action = text("action")?;
     if action == "create_account" {
         create_account(app, text("username")?, req["name"].as_str().unwrap_or(""))?;
         return Ok(json!({}));
+    }
+    if action == "forget_server" {
+        return forget_server(app, text("host")?);
     }
     let id: i64 = text("account")?.parse().context("which account?")?;
     let account = app.actor_where("id = ?1", params![id])?.ok_or_else(|| anyhow!("there is no such account"))?;
@@ -414,6 +546,39 @@ mod tests {
     async fn json_of(res: Response) -> (StatusCode, Value) {
         let status = res.status();
         (status, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
+    }
+
+    #[test]
+    fn failing_deliveries_are_grouped_by_server_with_dates_and_reasons() {
+        let (app, alice) = test_app();
+        let add = |inbox: &str, kind: &str, attempts: i64, done: bool, result: &str| {
+            app.db.lock().unwrap().execute(
+                "INSERT INTO deliveries (actor_id, inbox, body, attempts, done, last_result, next_attempt_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![alice.id, inbox, json!({ "type": kind, "to": [crate::PUBLIC] }).to_string(), attempts, done, result, unix() + 600, unix() - 3600],
+            ).unwrap();
+        };
+        add("https://gone.example/inbox", "Create", 3, false, "error sending request: dns error: Name does not resolve");
+        add("https://gone.example/users/x/inbox", "Create", 6, false, "error sending request: dns error: Name does not resolve");
+        add("https://gone.example/inbox", "Announce", 10, true, "dns error");
+        add("https://fine.example/inbox", "Create", 1, true, "202");
+        add("https://new.example/inbox", "Create", 0, false, "");
+        app.db.lock().unwrap().execute_batch(
+            "INSERT INTO followers (actor_id, uri, inbox, created_at) VALUES (1, 'https://gone.example/users/x', 'https://gone.example/users/x/inbox', '');
+             INSERT INTO followers (actor_id, uri, inbox, created_at) VALUES (1, 'https://fine.example/users/y', 'https://fine.example/inbox', '');",
+        ).unwrap();
+        let servers = delivery_problems(&app.db.lock().unwrap()).unwrap();
+        assert_eq!(servers.len(), 1, "delivered and not yet tried are not problems: {servers:?}");
+        let s = &servers[0];
+        assert_eq!((s["host"].as_str(), s["waiting"].as_i64(), s["gave_up"].as_i64(), s["attempts"].as_i64(), s["followers"].as_i64()), (Some("gone.example"), Some(2), Some(1), Some(6), Some(1)));
+        assert_eq!(s["what"], "2 posts");
+        assert!(s["reason"].as_str().unwrap().contains("no longer exists"));
+        assert!(s["since"].is_string() && s["next_try"].is_string());
+
+        assert!(forget_server(&app, "gone.example/%").is_err());
+        assert_eq!(forget_server(&app, "gone.example").unwrap(), json!({ "dropped": 2, "followers": 1 }));
+        let left: i64 = app.db.lock().unwrap().query_row("SELECT count(*) FROM followers", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 1);
+        assert_eq!(delivery_problems(&app.db.lock().unwrap()).unwrap()[0]["waiting"], 0);
     }
 
     #[test]
