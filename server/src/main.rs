@@ -1207,8 +1207,10 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .fallback(get(web))
         .with_state(app.clone());
     tokio::spawn(delivery_worker(app.clone()));
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!("ministodon for {} listening on 127.0.0.1:{port}", app.domain);
+    // Loopback unless told otherwise: the server expects a proxy in front of it for HTTPS.
+    let bind = std::env::var("MINISTODON_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await.with_context(|| format!("listening on {bind}:{port}"))?;
+    eprintln!("ministodon for {} listening on {bind}:{port}", app.domain);
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -1247,6 +1249,7 @@ const USAGE: &str = "usage:
 
 environment: MINISTODON_DOMAIN (required), MINISTODON_DB (default ministodon.sqlite),
   MINISTODON_MEDIA (default: media/ beside the database), MINISTODON_PORT (default 11770),
+  MINISTODON_BIND (default 127.0.0.1; the address to listen on),
   MINISTODON_WEB (serve the web app from this folder, not the copy built into the binary),
   MINISTODON_DELIVERY=off to queue outgoing activities without sending them,
   MINISTODON_GOOGLE_CLIENT_ID and MINISTODON_GOOGLE_CLIENT_SECRET to offer Google sign-in";

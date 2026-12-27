@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, effect, inject, input, signal } from '@angular/core';
 import { Account, Api, Status } from '../api';
 import { StatusCard } from '../status-card';
+import { mediaSrc } from '../media';
 
 @Component({
   imports: [StatusCard],
@@ -10,11 +11,11 @@ import { StatusCard } from '../status-card';
       <p class="error" role="alert">{{ error() }}</p>
     } @else if (account(); as a) {
       @if (a.header) {
-        <img class="header-image" [src]="a.header" alt="" />
+        <img class="header-image" [src]="src(a.header)" alt="" />
       }
       <div class="profile-head">
         @if (a.avatar) {
-          <img class="avatar" [src]="a.avatar" alt="" width="72" height="72" />
+          <img class="avatar" [src]="src(a.avatar)" alt="" width="72" height="72" />
         }
         <h1>
           {{ a.display_name }}
@@ -47,6 +48,7 @@ import { StatusCard } from '../status-card';
   `,
 })
 export class ProfilePage {
+  protected readonly src = mediaSrc;
   private readonly api = inject(Api);
   protected readonly host = location.host;
   /** The account's own domain, which is what its handle uses wherever the page is opened from. */

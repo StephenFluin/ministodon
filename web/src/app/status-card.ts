@@ -2,6 +2,7 @@ import { DatePipe } from '@angular/common';
 import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { Status } from './api';
+import { mediaSrc } from './media';
 
 /** One post: text, images, poll results, and the counts other servers have sent back. */
 @Component({
@@ -23,11 +24,11 @@ import { Status } from './api';
       @if (status().media_attachments.length) {
         <div class="media" [class.single]="status().media_attachments.length === 1">
           @for (m of status().media_attachments; track m.id) {
-            <a [href]="m.url" target="_blank" rel="noopener">
+            <a [href]="src(m.url)" target="_blank" rel="noopener">
               @if (m.type === 'video') {
-                <video [src]="m.url" controls [attr.aria-label]="m.description || 'Video'"></video>
+                <video [src]="src(m.url)" controls [attr.aria-label]="m.description || 'Video'"></video>
               } @else {
-                <img [src]="m.url" [alt]="m.description" loading="lazy" />
+                <img [src]="src(m.url)" [alt]="m.description" loading="lazy" />
               }
             </a>
           }
@@ -57,6 +58,7 @@ import { Status } from './api';
   `,
 })
 export class StatusCard {
+  protected readonly src = mediaSrc;
   readonly status = input.required<Status>();
   /** The post this page is about, as opposed to the rest of its thread. */
   readonly focused = input(false);
