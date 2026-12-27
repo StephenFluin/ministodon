@@ -142,6 +142,8 @@ In `/etc/ministodon.env`; restart after changing.
 | `MINISTODON_DB` | `ministodon.sqlite` | The database file. |
 | `MINISTODON_MEDIA` | `media/` beside the database | Where uploads are kept. |
 | `MINISTODON_PORT` | `11770` | Port to listen on. |
+| `MINISTODON_RESEND_KEY` | unset | Resend API key. With it, accounts can get email about messages and replies. |
+| `MINISTODON_MAIL_FROM` | `Ministodon <ministodon@<domain>>` | Sender of that email; its domain must be verified in Resend. |
 | `MINISTODON_BIND` | `127.0.0.1` | Address to listen on. Leave it unless the proxy is on another machine, or you are rehearsing a migration and want to browse it from another device (`0.0.0.0`). |
 | `MINISTODON_DELIVERY` | on | `off` queues outgoing activities without sending them. |
 | `MINISTODON_GOOGLE_CLIENT_ID`, `MINISTODON_GOOGLE_CLIENT_SECRET` | unset | Both set: offer "Sign in with Google". |

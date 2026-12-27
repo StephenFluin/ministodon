@@ -67,7 +67,7 @@ pub fn remember_actor(app: &App, uri: &str, doc: &Value) -> Result<()> {
 }
 
 /// Who an account is, for display: `{uri, acct, name, avatar, url, local}`.
-fn person(app: &App, uri: &str) -> Value {
+pub fn person(app: &App, uri: &str) -> Value {
     if let Some(a) = app.local_username(uri).and_then(|name| app.local_actor(&name).ok().flatten()) {
         return json!({
             "uri": uri, "acct": format!("{}@{}", a.username, app.domain), "name": a.name, "local": true,
@@ -175,12 +175,13 @@ fn store_note(app: &App, object: &Value, author: &str) -> Result<(String, String
     Ok((uri.to_string(), created_at))
 }
 
-fn add_to_feed(app: &App, actor_id: i64, post_uri: &str, boosted_by: &str, kind: &str, at: &str) -> Result<()> {
-    app.db.lock().unwrap().execute(
+/// Returns whether the entry is new.
+fn add_to_feed(app: &App, actor_id: i64, post_uri: &str, boosted_by: &str, kind: &str, at: &str) -> Result<bool> {
+    let added = app.db.lock().unwrap().execute(
         "INSERT OR IGNORE INTO feed (actor_id, post_uri, boosted_by, kind, at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![actor_id, post_uri, boosted_by, kind, at],
     )?;
-    Ok(())
+    Ok(added > 0)
 }
 
 /// What an activity from `sender` means for the reading side. The caller has already checked
@@ -229,7 +230,12 @@ pub fn on_activity(app: &App, sender: &str, kind: &str, activity: &Value) -> Res
                 add_to_feed(app, id, &uri, "", "home", &at)?;
             }
             for id in directs {
-                add_to_feed(app, id, &uri, "", "direct", &at)?;
+                if add_to_feed(app, id, &uri, "", "direct", &at)? {
+                    let html = text::sanitize(object["content"].as_str().unwrap_or(""));
+                    if let Err(e) = crate::notify::direct_message(app, id, &person(app, sender), &uri, &html) {
+                        eprintln!("could not queue a message email: {e:#}");
+                    }
+                }
             }
         }
         "Update" if object.is_object() => {

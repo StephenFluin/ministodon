@@ -7,6 +7,7 @@
 mod admin;
 mod api;
 mod import;
+mod notify;
 mod reading;
 mod sig;
 mod text;
@@ -100,6 +101,12 @@ const MIGRATIONS: &[&str] = &[
        id TEXT PRIMARY KEY, actor_id INTEGER NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL,
        created_at TEXT NOT NULL, in_reply_to TEXT);
      CREATE TABLE remote_media (url TEXT PRIMARY KEY);",
+    // Email about direct messages and replies: where each account wants it, and the queue.
+    "ALTER TABLE actors ADD COLUMN notify_email TEXT;
+     CREATE TABLE mail (
+       id INTEGER PRIMARY KEY, dedupe TEXT UNIQUE, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
+       created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+       sent INTEGER NOT NULL DEFAULT 0, last_result TEXT);",
 ];
 
 struct App {
@@ -118,6 +125,8 @@ struct App {
     pending: Mutex<HashMap<String, (admin::Pending, i64)>>,
     /// Accounts whose address is not `users/<username>`: lowercase username to path.
     paths: std::sync::RwLock<HashMap<String, String>>,
+    /// Resend API key and the sender address, when notification email is set up.
+    mail: Option<(String, String)>,
 }
 
 struct LocalActor {
@@ -218,7 +227,8 @@ impl App {
         let web_dir = std::env::var("MINISTODON_WEB").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
         let setting = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let google = setting("MINISTODON_GOOGLE_CLIENT_ID").zip(setting("MINISTODON_GOOGLE_CLIENT_SECRET"));
-        let app = Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http, sign_in_failures: Mutex::default(), google, pending: Mutex::default(), paths: Default::default() });
+        let mail = setting("MINISTODON_RESEND_KEY").map(|key| (key, setting("MINISTODON_MAIL_FROM").unwrap_or_else(|| format!("Ministodon <ministodon@{domain}>"))));
+        let app = Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http, sign_in_failures: Mutex::default(), google, pending: Mutex::default(), paths: Default::default(), mail });
         app.reload_paths()?;
         Ok(app)
     }
@@ -1089,7 +1099,12 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
                         }
                         return Ok(());
                     }
-                    _ => interact(&post_id, "reply", object_id)?,
+                    _ => {
+                        interact(&post_id, "reply", object_id)?;
+                        if let Err(e) = notify::reply(app, &post_id, &reading::person(app, &remote.uri), object) {
+                            eprintln!("could not queue a reply email: {e:#}");
+                        }
+                    }
                 }
             }
         }
@@ -1245,6 +1260,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/conversation", get(reading::conversation))
         .route("/api/ministodon/messages", post(reading::send_message))
         .route("/api/ministodon/handles", get(reading::handles))
+        .route("/api/ministodon/notifications", get(notify::settings).post(notify::save_settings))
         .route("/proxy/media", get(reading::proxy_media))
         .route("/api/v1/directory", get(api::directory))
         .route("/api/v1/accounts/lookup", get(api::lookup))
@@ -1253,6 +1269,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .fallback(get(web))
         .with_state(app.clone());
     tokio::spawn(delivery_worker(app.clone()));
+    tokio::spawn(notify::worker(app.clone()));
     let reader = app.clone();
     tokio::spawn(async move {
         let (mut tried, mut ticks) = (std::collections::HashSet::new(), 0u64);
@@ -1312,6 +1329,7 @@ const USAGE: &str = "usage:
   ministodon follower list <username>
   ministodon probe <username> <inbox url>      send one signed post straight to an inbox, print the answer
   ministodon queue                             pending and failed deliveries
+  ministodon notify <username> <email|off>     email about direct messages and replies
   ministodon follow <username> <user@domain>   follow an account on another server
   ministodon feed backfill                     put already-received posts into feeds (after an import)
   ministodon import <export folder>            accounts, followers, posts and media from another
@@ -1322,6 +1340,7 @@ const USAGE: &str = "usage:
 environment: MINISTODON_DOMAIN (required), MINISTODON_DB (default ministodon.sqlite),
   MINISTODON_MEDIA (default: media/ beside the database), MINISTODON_PORT (default 11770),
   MINISTODON_BIND (default 127.0.0.1; the address to listen on),
+  MINISTODON_RESEND_KEY and MINISTODON_MAIL_FROM to send notification email through Resend,
   MINISTODON_WEB (serve the web app from this folder, not the copy built into the binary),
   MINISTODON_DELIVERY=off to queue outgoing activities without sending them,
   MINISTODON_GOOGLE_CLIENT_ID and MINISTODON_GOOGLE_CLIENT_SECRET to offer Google sign-in";
@@ -1464,6 +1483,11 @@ async fn run(args: Vec<String>) -> Result<()> {
             let (status, text) = app.signed_post(&actor, inbox, body.as_bytes()).await?;
             println!("{inbox} answered {status} {text}");
         }
+        ["notify", username, email] => {
+            let me = need_actor(&app, username)?;
+            notify::set_address(&app, me.id, email)?;
+            println!("{}", if email.eq_ignore_ascii_case("off") { format!("{} gets no email", me.username) } else { format!("{} is emailed at {email} about messages and replies", me.username) });
+        }
         ["feed", "backfill"] => {
             println!("{} feed entries added from activities already received", reading::backfill(&app).await?);
         }
@@ -1509,7 +1533,7 @@ pub(crate) mod tests {
         migrate(&db).unwrap();
         let media_dir = std::env::temp_dir().join(format!("ministodon-test-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&media_dir).unwrap();
-        let app = Arc::new(App { domain: "mini.test".into(), web_dir: Some(media_dir.join("web")), media_dir, db: Mutex::new(db), http: reqwest::Client::new(), sign_in_failures: Mutex::default(), google: None, pending: Mutex::default(), paths: Default::default() });
+        let app = Arc::new(App { domain: "mini.test".into(), web_dir: Some(media_dir.join("web")), media_dir, db: Mutex::new(db), http: reqwest::Client::new(), sign_in_failures: Mutex::default(), google: None, pending: Mutex::default(), paths: Default::default(), mail: Some(("test key".into(), "Ministodon <ministodon@mini.test>".into())) });
         let key = sig::generate_key().unwrap();
         app.db
             .lock()

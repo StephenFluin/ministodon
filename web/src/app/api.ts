@@ -295,4 +295,12 @@ export class Api {
   handles(q: string): Promise<Person[]> {
     return this.call('/api/ministodon/handles?q=' + encodeURIComponent(q));
   }
+
+  /** Where the active account's email about messages and replies goes; `available` is false when the server cannot send email. */
+  notifications(): Promise<{ email: string; available: boolean }> {
+    return this.call('/api/ministodon/notifications');
+  }
+  setNotificationEmail(email: string): Promise<void> {
+    return this.call('/api/ministodon/notifications', this.json({ email }));
+  }
 }

@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, effect, inject, signal } from '@angular/core';
 import { Router, RouterLink } from '@angular/router';
 import { Api, ApiError } from '../api';
 
@@ -21,6 +21,20 @@ import { Api, ApiError } from '../api';
         </div>
       }
       <p><a routerLink="/sign-in">Add another account</a></p>
+
+      @if (mail(); as m) {
+        @if (m.available) {
+          <h2>Email for &#64;{{ me.username }}</h2>
+          <form (submit)="$event.preventDefault(); saveMail(address.value)">
+            <label for="address">Email me about direct messages and replies at</label>
+            <input id="address" #address type="text" inputmode="email" autocomplete="email" [value]="m.email" placeholder="Leave empty for no email" />
+            @if (mailNote()) {
+              <p [class.error]="mailFailed()" [attr.role]="mailFailed() ? 'alert' : 'status'">{{ mailNote() }}</p>
+            }
+            <button type="submit">Save</button>
+          </form>
+        }
+      }
 
       <h2>Change password for &#64;{{ me.username }}</h2>
       <form (submit)="$event.preventDefault(); change(current, next)">
@@ -49,8 +63,30 @@ export class AccountPage {
   protected readonly error = signal('');
   protected readonly done = signal(false);
 
+  protected readonly mail = signal<{ email: string; available: boolean } | null>(null);
+  protected readonly mailNote = signal('');
+  protected readonly mailFailed = signal(false);
+  private readonly who = computed(() => this.api.me()?.id ?? '');
+
   constructor() {
     if (!this.api.me()) this.router.navigate(['/sign-in']);
+    // The setting belongs to the active account: read it again after switching.
+    effect(() => {
+      this.mail.set(null);
+      this.mailNote.set('');
+      if (this.who()) this.api.notifications().then((m) => this.mail.set(m), () => undefined);
+    });
+  }
+
+  protected async saveMail(email: string): Promise<void> {
+    try {
+      await this.api.setNotificationEmail(email);
+      this.mailFailed.set(false);
+      this.mailNote.set(email.trim() ? 'Saved.' : 'Saved. No email will be sent.');
+    } catch (e) {
+      this.mailFailed.set(true);
+      this.mailNote.set((e as Error).message);
+    }
   }
 
   protected async change(current: HTMLInputElement, next: HTMLInputElement): Promise<void> {

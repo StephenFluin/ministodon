@@ -173,3 +173,18 @@ sudo systemctl disable --now ministodon ministodon-backup.timer ministodon-updat
 Then delete `/etc/systemd/system/ministodon*`, `/usr/local/lib/ministodon`,
 `/usr/local/sbin/ministodon`, `/etc/ministodon.env` and, once you are sure,
 `/var/lib/ministodon`. Other servers keep their copies of your posts.
+
+## Email about messages and replies (optional)
+
+Ministodon can email an account's owner when a direct message or a reply to one of their
+posts arrives. It sends through [Resend](https://resend.com), from a domain you have
+verified there. Add to `/etc/ministodon.env` and restart:
+
+```
+MINISTODON_RESEND_KEY=re_...
+MINISTODON_MAIL_FROM=Ministodon <ministodon@example.social>
+```
+
+Each account then chooses its address under Account settings, or you set it with
+`sudo ministodon notify <username> <email>` (`off` to stop). At most 20 emails an hour go
+to one address, each event is emailed once, and a failed email is retried a few times.
