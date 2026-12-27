@@ -64,3 +64,10 @@ form.inline { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5re
 form.inline label { grid-column: 1 / -1; }
 code.secret { display: block; padding: 0.5rem; overflow-wrap: anywhere; user-select: all; }
 .card header > span { display: flex; gap: 0.4rem; align-items: baseline; flex-wrap: wrap; }
+.header-image { display: block; width: 100%; max-height: 12rem; object-fit: cover; border-radius: 0.75rem; }
+.profile-head { display: flex; gap: 1rem; align-items: center; margin-top: 1rem; }
+.profile-head h1 { margin: 0; }
+.avatar { border-radius: 0.75rem; object-fit: cover; flex: none; }
+dl.fields { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 1rem; margin: 0.75rem 0; }
+dl.fields dt { color: var(--muted); }
+dl.fields dd { margin: 0; overflow-wrap: anywhere; }

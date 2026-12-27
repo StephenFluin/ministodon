@@ -6,6 +6,7 @@
 
 mod admin;
 mod api;
+mod import;
 mod sig;
 mod text;
 
@@ -72,6 +73,13 @@ const MIGRATIONS: &[&str] = &[
     // Admin accounts, and the Google account emails that may sign in to each account.
     "ALTER TABLE actors ADD COLUMN admin INTEGER NOT NULL DEFAULT 0;
      CREATE TABLE sign_in_emails (email TEXT NOT NULL, actor_id INTEGER NOT NULL, UNIQUE (email, actor_id));",
+    // Profiles (bio, pictures, fields), and for accounts moved in from a server that addressed
+    // them differently, the address path they must keep, e.g. `ap/users/1234`.
+    "ALTER TABLE actors ADD COLUMN path TEXT;
+     ALTER TABLE actors ADD COLUMN summary TEXT NOT NULL DEFAULT '';
+     ALTER TABLE actors ADD COLUMN avatar TEXT;
+     ALTER TABLE actors ADD COLUMN header TEXT;
+     ALTER TABLE actors ADD COLUMN fields TEXT NOT NULL DEFAULT '[]';",
 ];
 
 struct App {
@@ -88,6 +96,8 @@ struct App {
     google: Option<(String, String)>,
     /// Google sign-ins in flight: a value and the time it stops being accepted.
     pending: Mutex<HashMap<String, (admin::Pending, i64)>>,
+    /// Accounts whose address is not `users/<username>`: lowercase username to path.
+    paths: std::sync::RwLock<HashMap<String, String>>,
 }
 
 struct LocalActor {
@@ -97,6 +107,13 @@ struct LocalActor {
     private_pem: String,
     public_pem: String,
     created_at: String,
+    /// The bio, as HTML.
+    summary: String,
+    /// File names in the media folder.
+    avatar: Option<String>,
+    header: Option<String>,
+    /// Profile fields: `[{"name": ..., "value": ...}]`, plain text.
+    fields: Value,
 }
 
 struct RemoteActor {
@@ -181,14 +198,37 @@ impl App {
         let web_dir = std::env::var("MINISTODON_WEB").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
         let setting = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let google = setting("MINISTODON_GOOGLE_CLIENT_ID").zip(setting("MINISTODON_GOOGLE_CLIENT_SECRET"));
-        Ok(Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http, sign_in_failures: Mutex::default(), google, pending: Mutex::default() }))
+        let app = Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http, sign_in_failures: Mutex::default(), google, pending: Mutex::default(), paths: Default::default() });
+        app.reload_paths()?;
+        Ok(app)
     }
 
     fn base(&self) -> String {
         format!("https://{}", self.domain)
     }
+    /// Reads which accounts have an address of their own. Call after adding such an account.
+    fn reload_paths(&self) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare("SELECT lower(username), path FROM actors WHERE path IS NOT NULL")?;
+        let paths = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        *self.paths.write().unwrap() = paths;
+        Ok(())
+    }
+    /// An account's permanent address. Normally `/users/<username>`; an account moved in from
+    /// elsewhere keeps whatever address other servers already know it by.
     fn actor_uri(&self, username: &str) -> String {
-        format!("{}/users/{username}", self.base())
+        match self.paths.read().unwrap().get(&username.to_lowercase()) {
+            Some(path) => format!("{}/{path}", self.base()),
+            None => format!("{}/users/{username}", self.base()),
+        }
+    }
+    /// The username whose address has this path (`users/alice`, `ap/users/1234`).
+    fn username_at(&self, path: &str) -> Option<String> {
+        if let Some((name, _)) = self.paths.read().unwrap().iter().find(|(_, p)| p.as_str() == path) {
+            return Some(name.clone());
+        }
+        let name = path.strip_prefix("users/")?;
+        (!name.is_empty() && !name.contains('/')).then(|| name.to_string())
     }
     fn post_uri(&self, username: &str, id: &str) -> String {
         format!("{}/statuses/{id}", self.actor_uri(username))
@@ -201,7 +241,7 @@ impl App {
         self.actor_where("1 ORDER BY id LIMIT 1", params![])
     }
     fn actor_where(&self, clause: &str, args: impl rusqlite::Params) -> Result<Option<LocalActor>> {
-        let sql = format!("SELECT id, username, name, private_pem, public_pem, created_at FROM actors WHERE {clause}");
+        let sql = format!("SELECT id, username, name, private_pem, public_pem, created_at, summary, avatar, header, fields FROM actors WHERE {clause}");
         Ok(self
             .db
             .lock()
@@ -214,6 +254,10 @@ impl App {
                     private_pem: r.get(3)?,
                     public_pem: r.get(4)?,
                     created_at: r.get(5)?,
+                    summary: r.get(6)?,
+                    avatar: r.get(7)?,
+                    header: r.get(8)?,
+                    fields: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_else(|_| json!([])),
                 })
             })
             .optional()?)
@@ -221,14 +265,14 @@ impl App {
 
     /// The local username a URI like `https://<domain>/users/<name>` points at.
     fn local_username(&self, uri: &str) -> Option<String> {
-        let name = uri.strip_prefix(&format!("{}/users/", self.base()))?;
-        (!name.is_empty() && !name.contains('/')).then(|| name.to_string())
+        self.username_at(uri.strip_prefix(&format!("{}/", self.base()))?)
     }
 
     /// The id of the local post a URI like `https://<domain>/users/<name>/statuses/<id>` names.
     fn local_post_id(&self, uri: &str) -> Option<String> {
-        let rest = uri.strip_prefix(&format!("{}/users/", self.base()))?;
-        let (_, id) = rest.split_once("/statuses/")?;
+        let rest = uri.strip_prefix(&format!("{}/", self.base()))?;
+        let (owner, id) = rest.split_once("/statuses/")?;
+        self.username_at(owner)?;
         (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| id.to_string())
     }
 
@@ -292,7 +336,7 @@ impl App {
 
     fn actor_json(&self, a: &LocalActor) -> Value {
         let uri = self.actor_uri(&a.username);
-        json!({
+        let mut actor = json!({
             "@context": [AP_CONTEXT, "https://w3id.org/security/v1"],
             "id": uri,
             "type": "Person",
@@ -307,7 +351,34 @@ impl App {
             "discoverable": true,
             "endpoints": { "sharedInbox": format!("{}/inbox", self.base()) },
             "publicKey": { "id": format!("{uri}#main-key"), "owner": uri, "publicKeyPem": a.public_pem },
-        })
+        });
+        actor["summary"] = json!(a.summary);
+        let picture = |file: &String| json!({ "type": "Image", "mediaType": content_type(file), "url": self.media_url(file) });
+        if let Some(file) = &a.avatar {
+            actor["icon"] = picture(file);
+        }
+        if let Some(file) = &a.header {
+            actor["image"] = picture(file);
+        }
+        actor["attachment"] = json!(self.profile_fields(a).into_iter().map(|(name, html)| json!({ "type": "PropertyValue", "name": name, "value": html })).collect::<Vec<_>>());
+        actor
+    }
+
+    /// Profile fields as (name, HTML value). A value that is a web address becomes a link
+    /// marked rel="me", which is how other sites verify that the profile is theirs.
+    fn profile_fields(&self, a: &LocalActor) -> Vec<(String, String)> {
+        let empty = Vec::new();
+        a.fields
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .filter_map(|f| Some((f["name"].as_str()?.to_string(), f["value"].as_str()?.trim().to_string())))
+            .map(|(name, value)| {
+                let safe = text::escape_html(&value);
+                let is_link = value.starts_with("https://") && !value.contains(char::is_whitespace);
+                (name, if is_link { format!(r#"<a href="{safe}" rel="me nofollow noopener noreferrer" target="_blank">{safe}</a>"#) } else { safe })
+            })
+            .collect()
     }
 
     /// The federated form of a post: a Note, or a Question when it carries a poll.
@@ -685,7 +756,7 @@ async fn status_doc(State(app): State<Arc<App>>, Path((username, id)): Path<(Str
 
 /// Uploaded files, named by the server (`<id>.<ext>`), so the name is safe to join to the folder.
 async fn media_file(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response {
-    if file.is_empty() || !file.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') || file.starts_with('.') {
+    if file.is_empty() || !file.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) || file.starts_with('.') {
         return not_found();
     }
     let mime: Option<String> =
@@ -748,6 +819,10 @@ fn content_type(file: &str) -> &'static str {
         "webmanifest" => "application/manifest+json",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
         "txt" => "text/plain; charset=utf-8",
@@ -760,7 +835,7 @@ fn content_type(file: &str) -> &'static str {
 /// files by name, and for any other address its `index.html`, which then routes in the browser.
 async fn web(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path();
-    if ["/api/", "/auth/", "/users/", "/media/", "/.well-known/", "/nodeinfo/", "/inbox"].iter().any(|p| path.starts_with(p)) {
+    if ["/api/", "/auth/", "/ap/", "/users/", "/media/", "/.well-known/", "/nodeinfo/", "/inbox"].iter().any(|p| path.starts_with(p)) {
         return not_found();
     }
     let wants_json = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("json"));
@@ -1079,6 +1154,32 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/.well-known/nodeinfo", get(nodeinfo_links))
         .route("/nodeinfo/2.0", get(nodeinfo))
         .route("/inbox", post(inbox))
+        // Accounts moved in from Mastodon 4.5 or later are addressed by number.
+        .route("/ap/users/{id}", get(|s: State<Arc<App>>, Path(id): Path<String>| async move {
+            match s.username_at(&format!("ap/users/{id}")) {
+                Some(name) => actor_doc(s, Path(name)).await,
+                None => not_found(),
+            }
+        }))
+        .route("/ap/users/{id}/inbox", post(inbox))
+        .route("/ap/users/{id}/outbox", get(|s: State<Arc<App>>, Path(id): Path<String>| async move {
+            match s.username_at(&format!("ap/users/{id}")) {
+                Some(name) => outbox_doc(s, Path(name)).await,
+                None => not_found(),
+            }
+        }))
+        .route("/ap/users/{id}/followers", get(|s: State<Arc<App>>, Path(id): Path<String>| async move {
+            match s.username_at(&format!("ap/users/{id}")) {
+                Some(name) => followers_doc(s, Path(name)).await,
+                None => not_found(),
+            }
+        }))
+        .route("/ap/users/{id}/statuses/{post}", get(|s: State<Arc<App>>, Path((id, post)): Path<(String, String)>| async move {
+            match s.username_at(&format!("ap/users/{id}")) {
+                Some(name) => status_doc(s, Path((name, post))).await,
+                None => not_found(),
+            }
+        }))
         .route("/users/{username}", get(actor_doc))
         .route("/users/{username}/inbox", post(inbox))
         .route("/users/{username}/outbox", get(outbox_doc))
@@ -1139,6 +1240,8 @@ const USAGE: &str = "usage:
   ministodon follower list <username>
   ministodon probe <username> <inbox url>      send one signed post straight to an inbox, print the answer
   ministodon queue                             pending and failed deliveries
+  ministodon import <export folder>            accounts, followers, posts and media from another
+                                               server (see docs/migrating.md); safe to repeat
   ministodon backup <new file>                 consistent copy of the database, while running
   ministodon version
 
@@ -1250,6 +1353,10 @@ async fn run(args: Vec<String>) -> Result<()> {
                 println!("{username}\t{email}");
             }
         }
+        ["import", dir] => {
+            let report = import::run(&app, std::path::Path::new(dir))?;
+            print!("{report}");
+        }
         ["backup", file] => {
             // A consistent copy of the whole database, safe to take while the server runs.
             app.db.lock().unwrap().execute("VACUUM INTO ?1", params![file]).with_context(|| format!("writing {file}"))?;
@@ -1319,7 +1426,7 @@ pub(crate) mod tests {
         migrate(&db).unwrap();
         let media_dir = std::env::temp_dir().join(format!("ministodon-test-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&media_dir).unwrap();
-        let app = Arc::new(App { domain: "mini.test".into(), web_dir: Some(media_dir.join("web")), media_dir, db: Mutex::new(db), http: reqwest::Client::new(), sign_in_failures: Mutex::default(), google: None, pending: Mutex::default() });
+        let app = Arc::new(App { domain: "mini.test".into(), web_dir: Some(media_dir.join("web")), media_dir, db: Mutex::new(db), http: reqwest::Client::new(), sign_in_failures: Mutex::default(), google: None, pending: Mutex::default(), paths: Default::default() });
         let key = sig::generate_key().unwrap();
         app.db
             .lock()

@@ -66,6 +66,8 @@ fn account_entity(app: &App, a: &LocalActor) -> Result<Value> {
     let followers: i64 = db.query_row("SELECT count(*) FROM followers WHERE actor_id = ?1", params![a.id], |r| r.get(0))?;
     let (statuses, last): (i64, Option<String>) =
         db.query_row("SELECT count(*), max(created_at) FROM posts WHERE actor_id = ?1", params![a.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let picture = |file: &Option<String>| file.as_ref().map(|f| app.media_url(f)).unwrap_or_default();
+    let (avatar, header) = (picture(&a.avatar), picture(&a.header));
     Ok(json!({
         "id": a.id.to_string(),
         "username": a.username,
@@ -76,19 +78,19 @@ fn account_entity(app: &App, a: &LocalActor) -> Result<Value> {
         "discoverable": true,
         "group": false,
         "created_at": api_time(&a.created_at),
-        "note": "",
+        "note": a.summary,
         "url": format!("{}/@{}", app.base(), a.username),
         "uri": app.actor_uri(&a.username),
-        "avatar": "",
-        "avatar_static": "",
-        "header": "",
-        "header_static": "",
+        "avatar": avatar,
+        "avatar_static": avatar,
+        "header": header,
+        "header_static": header,
         "followers_count": followers,
         "following_count": 0,
         "statuses_count": statuses,
         "last_status_at": last.map(|t| t[..10].to_string()),
         "emojis": [],
-        "fields": [],
+        "fields": app.profile_fields(a).into_iter().map(|(name, value)| json!({ "name": name, "value": value, "verified_at": null })).collect::<Vec<_>>(),
     }))
 }
 

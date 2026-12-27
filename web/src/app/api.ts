@@ -17,6 +17,11 @@ export interface Account {
   url: string;
   followers_count: number;
   statuses_count: number;
+  /** The bio, as HTML made by the server. */
+  note: string;
+  avatar: string;
+  header: string;
+  fields: { name: string; value: string }[];
   /** Only present for your own signed-in accounts. */
   admin?: boolean;
 }

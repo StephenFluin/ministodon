@@ -13,7 +13,7 @@ import { Account, Api } from '../api';
       @for (a of list; track a.id) {
         <a class="card row" [routerLink]="['/@' + a.username]">
           <span>
-            <strong>{{ a.display_name }}</strong> <span class="muted">&#64;{{ a.username }}&#64;{{ host }}</span>
+            <strong>{{ a.display_name }}</strong> <span class="muted">&#64;{{ a.acct }}&#64;{{ domainOf(a.url) }}</span>
           </span>
           <span class="muted small">{{ a.statuses_count }} {{ a.statuses_count === 1 ? 'post' : 'posts' }} · {{ a.followers_count }} {{ a.followers_count === 1 ? 'follower' : 'followers' }}</span>
         </a>
@@ -28,6 +28,9 @@ import { Account, Api } from '../api';
 export class HomePage {
   private readonly api = inject(Api);
   protected readonly host = location.host;
+  protected domainOf(url: string): string {
+    return new URL(url).host;
+  }
   protected readonly accounts = signal<Account[] | null>(null);
   protected readonly error = signal('');
 

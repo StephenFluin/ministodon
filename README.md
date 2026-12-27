@@ -45,7 +45,9 @@ Mastodon apps) or [Mastodon](https://joinmastodon.org/) itself.
 - **API.** The part of Mastodon's API a posting tool needs: `verify_credentials`, media
   upload, create and read statuses (with `in_reply_to_id`, `media_ids`, `poll`), account
   lookup and account statuses. Access tokens are made on the command line.
-- **Moving in.** An account can be created with an existing private key, so a server taking
+- **Moving in from Mastodon.** `tools/mastodon-export.py` reads a Mastodon backup and
+  `ministodon import` loads it: accounts with their keys and exact addresses, profiles,
+  followers, public posts with media, and like, boost and reply counts. A server taking
   over a domain keeps the identities other servers already trust.
 - **Rehearsal mode.** `MINISTODON_DELIVERY=off` queues outgoing activities without sending.
 
@@ -116,6 +118,7 @@ installs it on a server of yours.
   `main.rs` holds storage, federation and the command line; `api.rs` the Mastodon-shaped
   API and password sign-in; `admin.rs` Google sign-in and the admin API; `sig.rs` HTTP signatures; `text.rs` turning post text into HTML.
 - `web/`: Angular, client-rendered, no SSR. About 70 KB over the wire.
+- `tools/`: the Mastodon export tool.
 - `deploy/`: the installer, systemd units, backup and update scripts, proxy examples.
 
 ## License

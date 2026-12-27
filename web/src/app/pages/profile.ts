@@ -9,10 +9,29 @@ import { StatusCard } from '../status-card';
     @if (error()) {
       <p class="error" role="alert">{{ error() }}</p>
     } @else if (account(); as a) {
-      <h1>
-        {{ a.display_name }}
-        <small class="muted">&#64;{{ a.username }}&#64;{{ host }}</small>
-      </h1>
+      @if (a.header) {
+        <img class="header-image" [src]="a.header" alt="" />
+      }
+      <div class="profile-head">
+        @if (a.avatar) {
+          <img class="avatar" [src]="a.avatar" alt="" width="72" height="72" />
+        }
+        <h1>
+          {{ a.display_name }}
+          <small class="muted">&#64;{{ a.username }}&#64;{{ domain(a) }}</small>
+        </h1>
+      </div>
+      @if (a.note) {
+        <div class="content" [innerHTML]="a.note"></div>
+      }
+      @if (a.fields.length) {
+        <dl class="fields">
+          @for (f of a.fields; track f.name) {
+            <dt>{{ f.name }}</dt>
+            <dd [innerHTML]="f.value"></dd>
+          }
+        </dl>
+      }
       <p class="muted">{{ a.statuses_count }} {{ a.statuses_count === 1 ? 'post' : 'posts' }} · {{ a.followers_count }} {{ a.followers_count === 1 ? 'follower' : 'followers' }}</p>
       @for (s of posts(); track s.id) {
         <app-status-card [status]="s" />
@@ -30,6 +49,10 @@ import { StatusCard } from '../status-card';
 export class ProfilePage {
   private readonly api = inject(Api);
   protected readonly host = location.host;
+  /** The account's own domain, which is what its handle uses wherever the page is opened from. */
+  protected domain(a: Account): string {
+    return new URL(a.url).host;
+  }
   readonly user = input.required<string>();
 
   protected readonly account = signal<Account | null>(null);
@@ -48,7 +71,7 @@ export class ProfilePage {
         .lookup(username)
         .then((account) => {
           this.account.set(account);
-          document.title = `${account.display_name} (@${account.username}@${this.host})`;
+          document.title = `${account.display_name} (@${account.username}@${this.domain(account)})`;
           return this.loadMore();
         })
         .catch((e: Error) => this.error.set(e.message === 'Record not found' ? `There is no account named ${username} here.` : e.message));
