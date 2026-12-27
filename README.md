@@ -21,8 +21,9 @@ event, you mostly post, and you would rather not run Postgres, Redis and a job q
 It does not fit yet if you want to:
 
 - **Do everything from the feed.** You can follow accounts, read their posts and boosts,
-  and exchange direct messages. You cannot yet like, boost or reply to other people's posts
-  from here, see notifications, or search.
+  like, boost and reply to them, and exchange direct messages. You cannot yet see
+  notifications, read whole threads, or search. Your boosts go to your followers but are
+  not listed on your profile here.
 - **Use a phone app.** Mastodon apps need OAuth sign-in, which is not built. You post from
   the built-in web page or over the API.
 - **Run a community.** There is no sign-up, no moderation tools and no block lists. Accounts

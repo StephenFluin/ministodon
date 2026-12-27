@@ -102,6 +102,9 @@ export interface RemotePost {
   created_at: string;
   account: Person;
   boosted_by: Person | null;
+  /** Whether the active account has liked or boosted it. */
+  liked?: boolean;
+  boosted?: boolean;
   attachments: { url: string; type: string; description: string }[];
 }
 
@@ -313,5 +316,14 @@ export class Api {
   /** Opens a post or an account on another server by its address. */
   open(uri: string): Promise<Lookup> {
     return this.call('/api/ministodon/lookup?uri=' + encodeURIComponent(uri));
+  }
+
+  /** Likes or boosts a post from another server, or takes that back. */
+  react(uri: string, kind: 'like' | 'boost', on: boolean): Promise<void> {
+    return this.call('/api/ministodon/react', this.json({ uri, kind, on }));
+  }
+  /** Replies in public to a post from another server. Answers the reply's page here. */
+  reply(uri: string, text: string): Promise<{ path: string }> {
+    return this.call('/api/ministodon/reply', this.json({ uri, text }));
   }
 }

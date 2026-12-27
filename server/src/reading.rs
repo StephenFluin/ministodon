@@ -457,6 +457,133 @@ pub async fn send_direct(app: &App, me: &LocalActor, to: &str, body: &str) -> Re
     Ok(json!({ "id": id, "mine": true, "content": formatted.html, "created_at": created_at, "attachments": [] }))
 }
 
+/// The inbox of an account on another server, from the cache when it is there.
+async fn inbox_of(app: &App, uri: &str) -> Result<String> {
+    let known: Option<String> = app.db.lock().unwrap().query_row("SELECT inbox FROM remote_actors WHERE uri = ?1", params![uri], |r| r.get(0)).optional()?;
+    match known {
+        Some(inbox) => Ok(inbox),
+        None => Ok(app.remote_actor(uri, false).await?.inbox),
+    }
+}
+
+/// Who wrote a post from another server that this server has seen.
+fn author_of(app: &App, post_uri: &str) -> Result<String> {
+    app.db
+        .lock()
+        .unwrap()
+        .query_row("SELECT actor FROM remote_posts WHERE uri = ?1", params![post_uri], |r| r.get(0))
+        .optional()?
+        .context("this server no longer has that post; open it again")
+}
+
+/// Likes or boosts a post from another server, or takes that back. A like goes to the
+/// author alone; a boost also goes to our followers, whose servers then show them the post.
+pub async fn react(app: &App, me: &LocalActor, post_uri: &str, kind: &str, on: bool) -> Result<()> {
+    let verb = match kind {
+        "like" => "Like",
+        "boost" => "Announce",
+        _ => bail!("unknown reaction {kind}"),
+    };
+    let mine = app.actor_uri(&me.username);
+    let existing: Option<(String, String)> = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT activity_id, author FROM reactions WHERE actor_id = ?1 AND post_uri = ?2 AND kind = ?3", params![me.id, post_uri, kind], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (activity_id, author) = match (&existing, on) {
+        (Some(_), true) | (None, false) => return Ok(()),
+        (Some(e), false) => e.clone(),
+        (None, true) => (format!("{mine}#{kind}s/{}", rand::random::<u64>()), author_of(app, post_uri)?),
+    };
+    let mut activity = json!({ "id": activity_id, "type": verb, "actor": mine, "object": post_uri });
+    if kind == "boost" {
+        activity["published"] = json!(now());
+        activity["to"] = json!([PUBLIC]);
+        activity["cc"] = json!([format!("{mine}/followers"), author]);
+    } else {
+        activity["to"] = json!([author]);
+    }
+    let body = if on {
+        activity["@context"] = json!(AP_CONTEXT);
+        activity
+    } else {
+        json!({ "@context": AP_CONTEXT, "id": format!("{activity_id}/undo"), "type": "Undo", "actor": mine, "to": activity["to"], "cc": activity["cc"], "object": activity })
+    };
+    let mut inboxes = vec![inbox_of(app, &author).await?];
+    if kind == "boost" {
+        let db = app.db.lock().unwrap();
+        let mut q = db.prepare("SELECT DISTINCT inbox FROM followers WHERE actor_id = ?1")?;
+        let followers: Vec<String> = q.query_map(params![me.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        inboxes.extend(followers);
+    }
+    inboxes.sort();
+    inboxes.dedup();
+    if on {
+        app.db.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO reactions (actor_id, post_uri, kind, author, activity_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![me.id, post_uri, kind, author, activity_id, now()],
+        )?;
+    } else {
+        app.db.lock().unwrap().execute("DELETE FROM reactions WHERE actor_id = ?1 AND post_uri = ?2 AND kind = ?3", params![me.id, post_uri, kind])?;
+    }
+    for inbox in &inboxes {
+        app.enqueue(me.id, inbox, &body)?;
+    }
+    Ok(())
+}
+
+/// Publishes a public reply to a post from another server. Returns the reply's page.
+pub async fn reply(app: &App, me: &LocalActor, post_uri: &str, body: &str) -> Result<String> {
+    if body.trim().is_empty() {
+        bail!("a reply needs text");
+    }
+    let author = author_of(app, post_uri)?;
+    inbox_of(app, &author).await?;
+    let them = person(app, &author);
+    let handle = them["acct"].as_str().filter(|a| a.contains('@')).context("that account's handle is not known yet; try again in a moment")?.to_string();
+    let url = them["url"].as_str().unwrap_or(&author).to_string();
+    let new = crate::NewPost { text: body.trim().to_string(), reply_to_remote: Some((post_uri.to_string(), author, handle, url)), ..Default::default() };
+    let (post, _) = app.publish(me, new).await?;
+    Ok(format!("/@{}/{}", post.username, post.id))
+}
+
+/// Adds `liked` and `boosted`, as the signed-in account sees the post.
+fn with_reactions(app: &App, actor_id: i64, mut post: Value) -> Value {
+    let kinds: Vec<String> = {
+        let db = app.db.lock().unwrap();
+        db.prepare("SELECT kind FROM reactions WHERE actor_id = ?1 AND post_uri = ?2")
+            .and_then(|mut q| q.query_map(params![actor_id, post["uri"].as_str()], |r| r.get(0))?.collect())
+            .unwrap_or_default()
+    };
+    post["liked"] = json!(kinds.iter().any(|k| k == "like"));
+    post["boosted"] = json!(kinds.iter().any(|k| k == "boost"));
+    post
+}
+
+pub async fn react_to(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let me = match api::authenticate(&app, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    match react(&app, &me, v["uri"].as_str().unwrap_or(""), v["kind"].as_str().unwrap_or(""), v["on"].as_bool().unwrap_or(true)).await {
+        Ok(()) => axum::Json(json!({})).into_response(),
+        Err(e) => api::error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
+pub async fn reply_to(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let me = match api::authenticate(&app, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match reply(&app, &me, &body_text(&body, "uri"), &body_text(&body, "text")).await {
+        Ok(path) => axum::Json(json!({ "path": path })).into_response(),
+        Err(e) => api::error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
+    }
+}
+
 /// Forgets old feed posts, posts nothing points at any more, and raw received activities.
 pub fn prune(app: &App) -> Result<()> {
     let db = app.db.lock().unwrap();
@@ -619,7 +746,7 @@ pub async fn lookup(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q
         if let Some(author) = strings(&doc["attributedTo"]).first() {
             let _ = app.remote_actor(author, false).await;
         }
-        Ok(json!({ "kind": "post", "post": stored_post(&app, &id)? }))
+        Ok(json!({ "kind": "post", "post": with_reactions(&app, me.id, stored_post(&app, &id)?) }))
     };
     match found.await {
         Ok(v) => axum::Json(v).into_response(),
@@ -637,7 +764,7 @@ pub async fn feed(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Que
             let more = rows.len() as i64 > limit;
             rows.truncate(limit as usize);
             let next = rows.last().map(|r| r.0.to_string()).filter(|_| more);
-            let items: Vec<Value> = rows.into_iter().map(|r| post_entity(&app, r)).collect();
+            let items: Vec<Value> = rows.into_iter().map(|r| with_reactions(&app, me.id, post_entity(&app, r))).collect();
             axum::Json(json!({ "items": items, "next": next })).into_response()
         }
         Err(e) => failure(e),
@@ -923,6 +1050,50 @@ mod tests {
         let who = json!({ "id": STAR, "type": "Person", "preferredUsername": "star" });
         assert_eq!(looked_up(&app, STAR, &who).unwrap().0, "account");
         assert!(looked_up(&app, "https://far.example/x", &json!({ "type": "Collection" })).is_err());
+    }
+
+    #[tokio::test]
+    async fn likes_boosts_and_replies_reach_the_author_and_boosts_reach_followers() {
+        let (app, alice) = test_app();
+        know(&app, STAR, "star");
+        app.db.lock().unwrap().execute("INSERT INTO followers (actor_id, uri, inbox, created_at) VALUES (?1, 'https://fan.example/users/f', 'https://fan.example/inbox', '')", params![alice.id]).unwrap();
+        let post = "https://far.example/p/30";
+        store_note(&app, &note(post, STAR, json!([PUBLIC]), json!({}))["object"], STAR).unwrap();
+        let sent = |app: &App| -> Vec<(String, Value)> {
+            let db = app.db.lock().unwrap();
+            let mut q = db.prepare("SELECT inbox, body FROM deliveries ORDER BY id").unwrap();
+            let rows: Vec<(String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            rows.into_iter().map(|(i, b)| (i, serde_json::from_str(&b).unwrap())).collect()
+        };
+
+        react(&app, &alice, post, "like", true).await.unwrap();
+        react(&app, &alice, post, "like", true).await.unwrap();
+        let out = sent(&app);
+        assert_eq!(out.len(), 1, "a like goes once, to the author only");
+        assert_eq!((out[0].0.as_str(), out[0].1["type"].as_str(), out[0].1["object"].as_str()), ("https://far.example/inbox", Some("Like"), Some(post)));
+        assert_eq!(with_reactions(&app, alice.id, stored_post(&app, post).unwrap())["liked"], true);
+
+        react(&app, &alice, post, "like", false).await.unwrap();
+        let out = sent(&app);
+        assert_eq!(out[1].1["type"], "Undo");
+        assert_eq!(out[1].1["object"]["id"], out[0].1["id"]);
+        assert_eq!(with_reactions(&app, alice.id, stored_post(&app, post).unwrap())["liked"], false);
+
+        react(&app, &alice, post, "boost", true).await.unwrap();
+        let out = sent(&app);
+        let boosts: Vec<&str> = out[2..].iter().filter(|(_, b)| b["type"] == "Announce").map(|(i, _)| i.as_str()).collect();
+        assert_eq!(boosts, ["https://fan.example/inbox", "https://far.example/inbox"]);
+        assert_eq!(out[2].1["to"], json!([PUBLIC]));
+
+        let path = reply(&app, &alice, post, "Well said").await.unwrap();
+        let written = app.post(path.rsplit('/').next().unwrap()).unwrap().unwrap();
+        assert_eq!(written.in_reply_to.as_deref(), Some(post));
+        assert!(written.content.contains("star") && written.content.contains("Well said"), "{}", written.content);
+        let create = sent(&app).into_iter().filter(|(_, b)| b["type"] == "Create").collect::<Vec<_>>();
+        assert!(create.iter().any(|(i, _)| i == "https://far.example/inbox"), "the reply reaches the author");
+        assert_eq!(create[0].1["object"]["inReplyTo"], post);
+        assert_eq!(create[0].1["object"]["tag"][0]["href"], STAR);
+        assert!(react(&app, &alice, "https://far.example/p/unknown", "like", true).await.is_err());
     }
 
     #[tokio::test]

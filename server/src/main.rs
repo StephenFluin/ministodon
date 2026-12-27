@@ -107,6 +107,10 @@ const MIGRATIONS: &[&str] = &[
        id INTEGER PRIMARY KEY, dedupe TEXT UNIQUE, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
        created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
        sent INTEGER NOT NULL DEFAULT 0, last_result TEXT);",
+    // Likes and boosts our accounts gave to posts on other servers.
+    "CREATE TABLE reactions (
+       actor_id INTEGER NOT NULL, post_uri TEXT NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL,
+       activity_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (actor_id, post_uri, kind));",
 ];
 
 struct App {
@@ -177,6 +181,9 @@ struct Poll {
 struct NewPost {
     text: String,
     in_reply_to_id: Option<String>,
+    /// A reply to a post on another server: that post's address, its author's address,
+    /// handle (`user@domain`) and profile page.
+    reply_to_remote: Option<(String, String, String, String)>,
     media_ids: Vec<String>,
     /// Option titles, seconds until it closes, whether several options may be chosen.
     poll: Option<(Vec<String>, i64, bool)>,
@@ -191,8 +198,19 @@ fn unix() -> i64 {
 fn iso(unix: i64) -> String {
     chrono::DateTime::from_timestamp(unix, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
+/// A new post id: the time in milliseconds and three more digits. Never the same twice in
+/// one run, even for posts written in the same millisecond.
 fn new_id() -> String {
-    format!("{}{:03}", chrono::Utc::now().timestamp_millis(), rand::random::<u16>() % 1000)
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let fresh = chrono::Utc::now().timestamp_millis() as u64 * 1000 + rand::random::<u64>() % 1000;
+    let mut last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let id = fresh.max(last + 1);
+        match LAST.compare_exchange(last, id, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+            Ok(_) => return id.to_string(),
+            Err(seen) => last = seen,
+        }
+    }
 }
 fn sha256_hex(input: &str) -> String {
     Sha256::digest(input.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
@@ -537,15 +555,28 @@ impl App {
                 let parent = self.post(id)?.with_context(|| format!("no post {id} to reply to"))?;
                 Some(self.post_uri(&parent.username, &parent.id))
             }
-            None => None,
+            None => new.reply_to_remote.as_ref().map(|r| r.0.clone()),
         };
+        // A reply names the person it answers: that is how it reaches them, and how their
+        // server knows to show it to them.
+        let mut new = new;
+        let mut known = HashMap::new();
+        if let Some((_, author, handle, url)) = &new.reply_to_remote {
+            let named = text::find_mentions(&new.text).iter().any(|(u, d)| format!("{u}@{d}").eq_ignore_ascii_case(handle));
+            if !named {
+                new.text = format!("@{handle} {}", new.text);
+            }
+            known.insert(handle.to_lowercase(), (author.clone(), url.clone()));
+        }
 
         let mut links = HashMap::new();
         let mut mentions = Vec::new();
         let mut tags = Vec::new();
         for (user, domain) in text::find_mentions(&new.text) {
             let handle = format!("{user}@{domain}");
-            let found = if domain.eq_ignore_ascii_case(&self.domain) {
+            let found = if let Some(pair) = known.get(&handle.to_lowercase()) {
+                Some(pair.clone())
+            } else if domain.eq_ignore_ascii_case(&self.domain) {
                 self.local_actor(&user)?.map(|a| (self.actor_uri(&a.username), format!("{}/@{}", self.base(), a.username)))
             } else {
                 self.resolve_mention(&user, &domain).await.ok().map(|r| (r.uri, r.url))
@@ -1261,6 +1292,8 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/messages", post(reading::send_message))
         .route("/api/ministodon/handles", get(reading::handles))
         .route("/api/ministodon/lookup", get(reading::lookup))
+        .route("/api/ministodon/react", post(reading::react_to))
+        .route("/api/ministodon/reply", post(reading::reply_to))
         .route("/api/ministodon/notifications", get(notify::settings).post(notify::save_settings))
         .route("/proxy/media", get(reading::proxy_media))
         .route("/api/v1/directory", get(api::directory))

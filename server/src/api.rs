@@ -273,6 +273,7 @@ pub async fn create_status(State(app): State<Arc<App>>, headers: HeaderMap, body
         in_reply_to_id: as_id(&req["in_reply_to_id"]),
         media_ids: req["media_ids"].as_array().into_iter().flatten().filter_map(as_id).collect(),
         poll,
+        reply_to_remote: None,
     };
     if new.text.chars().count() > 5000 {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "Validation failed: Text is longer than 5000 characters");
