@@ -10,7 +10,14 @@ function handle(wantPost: boolean) {
   };
 }
 
+/** True when the address carries `?uri=…`. */
+const hasUri = (): boolean => new URLSearchParams(location.search).has('uri');
+
 export const routes: Routes = [
+  // Other sites send people here with the address of a post or an account: `/?uri=<address>`,
+  // or Mastodon's `/authorize_interaction?uri=<address>`.
+  { path: '', pathMatch: 'full', canMatch: [hasUri], title: 'Open', loadComponent: () => import('./pages/open').then((m) => m.OpenPage) },
+  { path: 'authorize_interaction', title: 'Open', loadComponent: () => import('./pages/open').then((m) => m.OpenPage) },
   { path: '', title: 'Ministodon', loadComponent: () => import('./pages/home').then((m) => m.HomePage) },
   { path: 'sign-in', title: 'Sign in', loadComponent: () => import('./pages/sign-in').then((m) => m.SignInPage) },
   { path: 'account', title: 'Account', loadComponent: () => import('./pages/account').then((m) => m.AccountPage) },

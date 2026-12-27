@@ -105,6 +105,12 @@ export interface RemotePost {
   attachments: { url: string; type: string; description: string }[];
 }
 
+/** What an address from another site turned out to be. */
+export type Lookup =
+  | { kind: 'post'; post: RemotePost }
+  | { kind: 'account'; account: Person; following: string | null }
+  | { kind: 'local'; path: string };
+
 export interface Message {
   id: string;
   mine: boolean;
@@ -302,5 +308,10 @@ export class Api {
   }
   setNotificationEmail(email: string): Promise<void> {
     return this.call('/api/ministodon/notifications', this.json({ email }));
+  }
+
+  /** Opens a post or an account on another server by its address. */
+  open(uri: string): Promise<Lookup> {
+    return this.call('/api/ministodon/lookup?uri=' + encodeURIComponent(uri));
   }
 }

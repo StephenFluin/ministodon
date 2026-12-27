@@ -1260,6 +1260,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/conversation", get(reading::conversation))
         .route("/api/ministodon/messages", post(reading::send_message))
         .route("/api/ministodon/handles", get(reading::handles))
+        .route("/api/ministodon/lookup", get(reading::lookup))
         .route("/api/ministodon/notifications", get(notify::settings).post(notify::save_settings))
         .route("/proxy/media", get(reading::proxy_media))
         .route("/api/v1/directory", get(api::directory))

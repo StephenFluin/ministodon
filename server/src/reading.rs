@@ -560,6 +560,73 @@ fn feed_rows(app: &App, actor_id: i64, kind: &str, before: i64, limit: i64, only
     Ok(rows)
 }
 
+/// What a fetched document is, for `lookup`: a public post is stored and shown, an account
+/// is remembered. `asked` is the address that was fetched.
+fn looked_up(app: &App, asked: &str, doc: &Value) -> Result<(String, String)> {
+    let id = doc["id"].as_str().context("that address is not a post or an account")?;
+    if safe_url(id)?.host_str() != safe_url(asked)?.host_str() {
+        bail!("{asked} answered with something from another server");
+    }
+    let kind = doc["type"].as_str().unwrap_or("");
+    if ["Person", "Service", "Application", "Group", "Organization"].contains(&kind) {
+        return Ok(("account".into(), id.to_string()));
+    }
+    let author = strings(&doc["attributedTo"]).into_iter().next().context("that address is not a post or an account")?;
+    let mut recipients = strings(&doc["to"]);
+    recipients.extend(strings(&doc["cc"]));
+    if !is_public(&recipients) {
+        bail!("that post is not public");
+    }
+    store_note(app, doc, &author)?;
+    Ok(("post".into(), id.to_string()))
+}
+
+fn stored_post(app: &App, uri: &str) -> Result<Value> {
+    let row: Row = app.db.lock().unwrap().query_row(
+        "SELECT 0, uri, '', actor, content, summary, coalesce(url, uri), created_at, in_reply_to, attachments FROM remote_posts WHERE uri = ?1",
+        params![uri],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
+    )?;
+    Ok(post_entity(app, row))
+}
+
+/// Opens a post or an account by its address, as other sites link to it with `?uri=`.
+/// Answers `{kind: "post", post}`, `{kind: "account", account, following}` or, for something
+/// on this server, `{kind: "local", path}`.
+pub async fn lookup(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let me = signed_in!(app, headers);
+    let asked = q.get("uri").map(|u| u.trim()).unwrap_or("");
+    if let Some(id) = app.local_post_id(asked) {
+        let owner = app.post(&id).ok().flatten().map(|p| p.username);
+        return match owner {
+            Some(name) => axum::Json(json!({ "kind": "local", "path": format!("/@{name}/{id}") })).into_response(),
+            None => refused(anyhow::anyhow!("that post is gone")),
+        };
+    }
+    if let Some(name) = app.local_username(asked) {
+        return axum::Json(json!({ "kind": "local", "path": format!("/@{name}") })).into_response();
+    }
+    let found = async {
+        let doc = app.signed_get(asked).await.context("could not open that address as a post or an account")?;
+        let (kind, id) = looked_up(&app, asked, &doc)?;
+        if kind == "account" {
+            let remote = app.remote_actor(&id, false).await?;
+            let state: Option<String> =
+                app.db.lock().unwrap().query_row("SELECT state FROM following WHERE actor_id = ?1 AND uri = ?2", params![me.id, remote.uri], |r| r.get(0)).optional()?;
+            return Ok(json!({ "kind": "account", "account": person(&app, &remote.uri), "following": state }));
+        }
+        // Learn who wrote it, so the post shows a name and a picture. Not fatal if that fails.
+        if let Some(author) = strings(&doc["attributedTo"]).first() {
+            let _ = app.remote_actor(author, false).await;
+        }
+        Ok(json!({ "kind": "post", "post": stored_post(&app, &id)? }))
+    };
+    match found.await {
+        Ok(v) => axum::Json(v).into_response(),
+        Err(e) => refused(e),
+    }
+}
+
 /// The home feed: posts and boosts from followed accounts, newest first.
 pub async fn feed(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
     let me = signed_in!(app, headers);
@@ -833,6 +900,29 @@ mod tests {
         assert_eq!(feed_of(&app, alice.id, "home").len(), 2);
         on_activity(&app, STAR, "Delete", &json!({ "type": "Delete", "actor": STAR, "object": { "id": "https://far.example/p/1", "type": "Tombstone" } })).unwrap();
         assert_eq!(feed_of(&app, alice.id, "home").len(), 1);
+    }
+
+    #[test]
+    fn a_looked_up_address_is_a_public_post_or_an_account_from_the_server_asked() {
+        let (app, _alice) = test_app();
+        know(&app, STAR, "star");
+        let post = json!({ "id": "https://far.example/p/20", "type": "Note", "attributedTo": STAR, "to": [PUBLIC], "content": "<p>Hi <script>x()</script>there</p>" });
+        assert_eq!(looked_up(&app, "https://far.example/@star/20", &post).unwrap(), ("post".to_string(), "https://far.example/p/20".to_string()));
+        let shown = stored_post(&app, "https://far.example/p/20").unwrap();
+        assert_eq!(shown["content"], "<p>Hi there</p>");
+        assert_eq!(shown["account"]["acct"], "star@far.example");
+
+        let mut private = post.clone();
+        private["id"] = json!("https://far.example/p/21");
+        private["to"] = json!(["https://far.example/users/star/followers"]);
+        assert!(looked_up(&app, "https://far.example/p/21", &private).is_err(), "only public posts");
+        assert!(stored_post(&app, "https://far.example/p/21").is_err());
+        assert!(looked_up(&app, "https://other.example/x", &post).is_err(), "the answer must come from the server asked");
+        let forged = json!({ "id": "https://far.example/p/22", "type": "Note", "attributedTo": "https://evil.example/users/m", "to": [PUBLIC], "content": "x" });
+        assert!(looked_up(&app, "https://far.example/p/22", &forged).is_err(), "a post lives on its author's server");
+        let who = json!({ "id": STAR, "type": "Person", "preferredUsername": "star" });
+        assert_eq!(looked_up(&app, STAR, &who).unwrap().0, "account");
+        assert!(looked_up(&app, "https://far.example/x", &json!({ "type": "Collection" })).is_err());
     }
 
     #[tokio::test]
