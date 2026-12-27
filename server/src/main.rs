@@ -1207,6 +1207,16 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .fallback(get(web))
         .with_state(app.clone());
     tokio::spawn(delivery_worker(app.clone()));
+    // `ministodon import` runs as its own process: pick up the addresses it adds.
+    let watcher = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            if let Err(e) = watcher.reload_paths() {
+                eprintln!("could not re-read account addresses: {e:#}");
+            }
+        }
+    });
     // Loopback unless told otherwise: the server expects a proxy in front of it for HTTPS.
     let bind = std::env::var("MINISTODON_BIND").unwrap_or_else(|_| "127.0.0.1".into());
     let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await.with_context(|| format!("listening on {bind}:{port}"))?;
