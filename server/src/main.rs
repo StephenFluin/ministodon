@@ -4,27 +4,73 @@
 //! `/users/<name>/statuses/<id>`) so accounts imported from a Mastodon server keep their
 //! addresses and other servers see the same actors.
 
+mod api;
 mod sig;
+mod text;
 
 use anyhow::{anyhow, bail, Context, Result};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 const AP_JSON: &str = "application/activity+json";
+const AP_CONTEXT: &str = "https://www.w3.org/ns/activitystreams";
 const MAX_ATTEMPTS: i64 = 10;
+
+/// Schema changes, applied in order. Append only: `PRAGMA user_version` records how many ran.
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS actors (
+       id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL,
+       private_pem TEXT NOT NULL, public_pem TEXT NOT NULL, created_at TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS followers (
+       actor_id INTEGER NOT NULL, uri TEXT NOT NULL, inbox TEXT NOT NULL, created_at TEXT NOT NULL,
+       UNIQUE (actor_id, uri));
+     CREATE TABLE IF NOT EXISTS posts (
+       id TEXT PRIMARY KEY, actor_id INTEGER NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS received (
+       id INTEGER PRIMARY KEY, activity_id TEXT UNIQUE, actor TEXT NOT NULL, type TEXT NOT NULL,
+       body TEXT NOT NULL, received_at TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS deliveries (
+       id INTEGER PRIMARY KEY, actor_id INTEGER NOT NULL, inbox TEXT NOT NULL, body TEXT NOT NULL,
+       attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
+       done INTEGER NOT NULL DEFAULT 0, last_result TEXT);
+     CREATE TABLE IF NOT EXISTS remote_actors (
+       uri TEXT PRIMARY KEY, public_pem TEXT NOT NULL, inbox TEXT NOT NULL, fetched_at INTEGER NOT NULL);",
+    // Threads, hashtags and mentions on posts; API tokens; uploads; likes, boosts and replies
+    // received for our posts; polls and the votes other servers send.
+    "ALTER TABLE posts ADD COLUMN in_reply_to TEXT;
+     ALTER TABLE posts ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+     ALTER TABLE posts ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]';
+     ALTER TABLE remote_actors ADD COLUMN url TEXT;
+     CREATE TABLE tokens (
+       hash TEXT PRIMARY KEY, actor_id INTEGER NOT NULL, label TEXT NOT NULL, created_at TEXT NOT NULL);
+     CREATE TABLE media (
+       id TEXT PRIMARY KEY, actor_id INTEGER NOT NULL, file TEXT NOT NULL, mime TEXT NOT NULL,
+       description TEXT NOT NULL DEFAULT '', post_id TEXT, created_at TEXT NOT NULL);
+     CREATE TABLE interactions (
+       post_id TEXT NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '',
+       UNIQUE (post_id, actor, kind, ref));
+     CREATE TABLE polls (
+       post_id TEXT PRIMARY KEY, options TEXT NOT NULL, multiple INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+       dirty INTEGER NOT NULL DEFAULT 0, update_sent_at INTEGER NOT NULL DEFAULT 0, closed_sent INTEGER NOT NULL DEFAULT 0);
+     CREATE TABLE poll_votes (
+       post_id TEXT NOT NULL, actor TEXT NOT NULL, choice INTEGER NOT NULL, UNIQUE (post_id, actor, choice));",
+];
 
 struct App {
     domain: String,
+    media_dir: PathBuf,
     db: Mutex<Connection>,
     http: reqwest::Client,
 }
@@ -42,44 +88,82 @@ struct RemoteActor {
     uri: String,
     public_pem: String,
     inbox: String,
+    /// The human-facing profile page, which mentions link to.
+    url: String,
+}
+
+struct Post {
+    id: String,
+    actor_id: i64,
+    username: String,
+    content: String,
+    created_at: String,
+    in_reply_to: Option<String>,
+    tags: Value,
+    mentions: Vec<String>,
+}
+
+struct Poll {
+    options: Vec<String>,
+    multiple: bool,
+    expires_at: i64,
+    votes: Vec<i64>,
+    voters: i64,
+}
+
+/// What a client asks for when it posts.
+#[derive(Default)]
+struct NewPost {
+    text: String,
+    in_reply_to_id: Option<String>,
+    media_ids: Vec<String>,
+    /// Option titles, seconds until it closes, whether several options may be chosen.
+    poll: Option<(Vec<String>, i64, bool)>,
 }
 
 fn now() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
+fn unix() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+fn iso(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+fn new_id() -> String {
+    format!("{}{:03}", chrono::Utc::now().timestamp_millis(), rand::random::<u16>() % 1000)
+}
+fn sha256_hex(input: &str) -> String {
+    Sha256::digest(input.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn migrate(db: &Connection) -> Result<()> {
+    let done: usize = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    for (i, step) in MIGRATIONS.iter().enumerate().skip(done) {
+        db.execute_batch(&format!("BEGIN; {step} PRAGMA user_version = {}; COMMIT;", i + 1))
+            .with_context(|| format!("database migration {} failed", i + 1))?;
+    }
+    Ok(())
+}
 
 impl App {
     fn open() -> Result<Arc<App>> {
         let domain = std::env::var("MINISTODON_DOMAIN").context("set MINISTODON_DOMAIN, e.g. social.example.com")?;
-        let path = std::env::var("MINISTODON_DB").unwrap_or_else(|_| "ministodon.sqlite".into());
-        let db = Connection::open(&path).with_context(|| format!("opening {path}"))?;
+        let path = PathBuf::from(std::env::var("MINISTODON_DB").unwrap_or_else(|_| "ministodon.sqlite".into()));
+        let media_dir = match std::env::var("MINISTODON_MEDIA") {
+            Ok(dir) => PathBuf::from(dir),
+            Err(_) => path.parent().unwrap_or(std::path::Path::new(".")).join("media"),
+        };
+        let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(10))?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS actors (
-               id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL,
-               private_pem TEXT NOT NULL, public_pem TEXT NOT NULL, created_at TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS followers (
-               actor_id INTEGER NOT NULL, uri TEXT NOT NULL, inbox TEXT NOT NULL, created_at TEXT NOT NULL,
-               UNIQUE (actor_id, uri));
-             CREATE TABLE IF NOT EXISTS posts (
-               id TEXT PRIMARY KEY, actor_id INTEGER NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS received (
-               id INTEGER PRIMARY KEY, activity_id TEXT UNIQUE, actor TEXT NOT NULL, type TEXT NOT NULL,
-               body TEXT NOT NULL, received_at TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS deliveries (
-               id INTEGER PRIMARY KEY, actor_id INTEGER NOT NULL, inbox TEXT NOT NULL, body TEXT NOT NULL,
-               attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL DEFAULT 0,
-               done INTEGER NOT NULL DEFAULT 0, last_result TEXT);
-             CREATE TABLE IF NOT EXISTS remote_actors (
-               uri TEXT PRIMARY KEY, public_pem TEXT NOT NULL, inbox TEXT NOT NULL, fetched_at INTEGER NOT NULL);",
-        )?;
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        migrate(&db)?;
         let http = reqwest::Client::builder()
             .user_agent(concat!("ministodon/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::limited(3))
             .build()?;
-        Ok(Arc::new(App { domain, db: Mutex::new(db), http }))
+        Ok(Arc::new(App { domain, media_dir, db: Mutex::new(db), http }))
     }
 
     fn base(&self) -> String {
@@ -87,6 +171,9 @@ impl App {
     }
     fn actor_uri(&self, username: &str) -> String {
         format!("{}/users/{username}", self.base())
+    }
+    fn post_uri(&self, username: &str, id: &str) -> String {
+        format!("{}/statuses/{id}", self.actor_uri(username))
     }
 
     fn local_actor(&self, username: &str) -> Result<Option<LocalActor>> {
@@ -120,10 +207,75 @@ impl App {
         (!name.is_empty() && !name.contains('/')).then(|| name.to_string())
     }
 
+    /// The id of the local post a URI like `https://<domain>/users/<name>/statuses/<id>` names.
+    fn local_post_id(&self, uri: &str) -> Option<String> {
+        let rest = uri.strip_prefix(&format!("{}/users/", self.base()))?;
+        let (_, id) = rest.split_once("/statuses/")?;
+        (!id.is_empty() && id.chars().all(|c| c.is_ascii_digit())).then(|| id.to_string())
+    }
+
+    fn posts_where(&self, clause: &str, args: impl rusqlite::Params) -> Result<Vec<Post>> {
+        let sql = format!(
+            "SELECT p.id, p.actor_id, a.username, p.content, p.created_at, p.in_reply_to, p.tags, p.mentions
+             FROM posts p JOIN actors a ON a.id = p.actor_id WHERE {clause}"
+        );
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare(&sql)?;
+        let rows = q.query_map(args, |r| {
+            Ok(Post {
+                id: r.get(0)?,
+                actor_id: r.get(1)?,
+                username: r.get(2)?,
+                content: r.get(3)?,
+                created_at: r.get(4)?,
+                in_reply_to: r.get(5)?,
+                tags: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(json!([])),
+                mentions: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    fn post(&self, id: &str) -> Result<Option<Post>> {
+        Ok(self.posts_where("p.id = ?1", params![id])?.pop())
+    }
+
+    fn poll(&self, post_id: &str) -> Result<Option<Poll>> {
+        let db = self.db.lock().unwrap();
+        let row: Option<(String, bool, i64)> = db
+            .query_row("SELECT options, multiple, expires_at FROM polls WHERE post_id = ?1", params![post_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((options, multiple, expires_at)) = row else { return Ok(None) };
+        let options: Vec<String> = serde_json::from_str(&options)?;
+        let mut votes = vec![0; options.len()];
+        let mut q = db.prepare("SELECT choice, count(*) FROM poll_votes WHERE post_id = ?1 GROUP BY choice")?;
+        for row in q.query_map(params![post_id], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, i64>(1)?)))? {
+            let (choice, count) = row?;
+            if let Some(slot) = votes.get_mut(choice) {
+                *slot = count;
+            }
+        }
+        let voters =
+            db.query_row("SELECT count(DISTINCT actor) FROM poll_votes WHERE post_id = ?1", params![post_id], |r| r.get(0))?;
+        Ok(Some(Poll { options, multiple, expires_at, votes, voters }))
+    }
+
+    /// `(id, file, mime, description)` for each upload attached to a post, in upload order.
+    fn attachments(&self, post_id: &str) -> Result<Vec<(String, String, String, String)>> {
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare("SELECT id, file, mime, description FROM media WHERE post_id = ?1 ORDER BY id")?;
+        let rows = q.query_map(params![post_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    fn media_url(&self, file: &str) -> String {
+        format!("{}/media/{file}", self.base())
+    }
+
     fn actor_json(&self, a: &LocalActor) -> Value {
         let uri = self.actor_uri(&a.username);
         json!({
-            "@context": ["https://www.w3.org/ns/activitystreams", "https://w3id.org/security/v1"],
+            "@context": [AP_CONTEXT, "https://w3id.org/security/v1"],
             "id": uri,
             "type": "Person",
             "preferredUsername": a.username,
@@ -140,32 +292,65 @@ impl App {
         })
     }
 
-    fn note_json(&self, username: &str, id: &str, content: &str, created_at: &str) -> Value {
-        let actor = self.actor_uri(username);
-        json!({
-            "id": format!("{actor}/statuses/{id}"),
+    /// The federated form of a post: a Note, or a Question when it carries a poll.
+    fn object_json(&self, p: &Post) -> Result<Value> {
+        let actor = self.actor_uri(&p.username);
+        let mut cc = vec![format!("{actor}/followers")];
+        cc.extend(p.mentions.iter().cloned());
+        let attachments: Vec<Value> = self
+            .attachments(&p.id)?
+            .iter()
+            .map(|(_, file, mime, description)| {
+                json!({ "type": "Document", "mediaType": mime, "url": self.media_url(file), "name": description })
+            })
+            .collect();
+        let mut object = json!({
+            "id": self.post_uri(&p.username, &p.id),
             "type": "Note",
-            "published": created_at,
+            "published": p.created_at,
             "attributedTo": actor,
-            "content": content,
-            "url": format!("{}/@{username}/{id}", self.base()),
+            "inReplyTo": p.in_reply_to,
+            "content": p.content,
+            "url": format!("{}/@{}/{}", self.base(), p.username, p.id),
             "to": [PUBLIC],
-            "cc": [format!("{actor}/followers")],
-        })
+            "cc": cc,
+            "tag": p.tags,
+            "attachment": attachments,
+        });
+        if let Some(poll) = self.poll(&p.id)? {
+            let options: Vec<Value> = poll
+                .options
+                .iter()
+                .zip(&poll.votes)
+                .map(|(title, count)| json!({ "type": "Note", "name": title, "replies": { "type": "Collection", "totalItems": count } }))
+                .collect();
+            object["type"] = json!("Question");
+            object[if poll.multiple { "anyOf" } else { "oneOf" }] = json!(options);
+            object["endTime"] = json!(iso(poll.expires_at));
+            object["votersCount"] = json!(poll.voters);
+            if poll.expires_at <= unix() {
+                object["closed"] = json!(iso(poll.expires_at));
+            }
+        }
+        Ok(object)
     }
 
-    fn create_json(&self, username: &str, id: &str, content: &str, created_at: &str) -> Value {
-        let note = self.note_json(username, id, content, created_at);
-        json!({
-            "@context": "https://www.w3.org/ns/activitystreams",
-            "id": format!("{}/activity", note["id"].as_str().unwrap()),
-            "type": "Create",
-            "actor": note["attributedTo"],
-            "published": created_at,
-            "to": note["to"],
-            "cc": note["cc"],
-            "object": note,
-        })
+    fn activity_json(&self, kind: &str, p: &Post) -> Result<Value> {
+        let object = self.object_json(p)?;
+        let id = match kind {
+            "Create" => format!("{}/activity", object["id"].as_str().unwrap()),
+            _ => format!("{}#updates/{}", object["id"].as_str().unwrap(), unix()),
+        };
+        Ok(json!({
+            "@context": AP_CONTEXT,
+            "id": id,
+            "type": kind,
+            "actor": object["attributedTo"],
+            "published": p.created_at,
+            "to": object["to"],
+            "cc": object["cc"],
+            "object": object,
+        }))
     }
 
     fn enqueue(&self, actor_id: i64, inbox: &str, body: &Value) -> Result<()> {
@@ -176,26 +361,115 @@ impl App {
         Ok(())
     }
 
-    /// Stores a post and queues it for every follower's server (one delivery per distinct inbox).
-    fn publish(&self, actor: &LocalActor, text: &str) -> Result<(String, usize)> {
-        let id = format!("{}{:03}", chrono::Utc::now().timestamp_millis(), rand::random::<u16>() % 1000);
-        let content = format!("<p>{}</p>", escape_html(text).replace('\n', "<br>"));
-        let created = now();
-        let inboxes: Vec<String> = {
+    /// Queues an activity about a post for every follower's server and everyone it mentions,
+    /// once per distinct inbox. Returns how many servers that is.
+    fn fan_out(&self, p: &Post, activity: &Value) -> Result<usize> {
+        let mut inboxes: Vec<String> = {
             let db = self.db.lock().unwrap();
-            db.execute(
-                "INSERT INTO posts (id, actor_id, content, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![id, actor.id, content, created],
-            )?;
             let mut q = db.prepare("SELECT DISTINCT inbox FROM followers WHERE actor_id = ?1")?;
-            let rows = q.query_map(params![actor.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-            rows
+            let mut all: Vec<String> = q.query_map(params![p.actor_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for mention in &p.mentions {
+                let inbox: Option<String> =
+                    db.query_row("SELECT inbox FROM remote_actors WHERE uri = ?1", params![mention], |r| r.get(0)).optional()?;
+                all.extend(inbox);
+            }
+            all
         };
-        let activity = self.create_json(&actor.username, &id, &content, &created);
+        inboxes.sort();
+        inboxes.dedup();
         for inbox in &inboxes {
-            self.enqueue(actor.id, inbox, &activity)?;
+            self.enqueue(p.actor_id, inbox, activity)?;
         }
-        Ok((id, inboxes.len()))
+        Ok(inboxes.len())
+    }
+
+    /// Finds `@user@domain` through that domain's WebFinger.
+    async fn resolve_mention(&self, user: &str, domain: &str) -> Result<RemoteActor> {
+        let url = safe_url(&format!("https://{domain}/.well-known/webfinger?resource=acct:{user}@{domain}"))?;
+        let doc: Value = self.http.get(url).header("accept", "application/jrd+json").send().await?.error_for_status()?.json().await?;
+        let href = doc["links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|l| l["rel"] == "self" && l["type"].as_str().is_some_and(|t| t.contains("activity+json")))
+            .and_then(|l| l["href"].as_str())
+            .context("webfinger has no ActivityPub link")?;
+        self.remote_actor(href, false).await
+    }
+
+    /// Stores a post and queues it for delivery. Returns it with how many servers it goes to.
+    async fn publish(&self, actor: &LocalActor, new: NewPost) -> Result<(Post, usize)> {
+        if new.poll.is_some() && !new.media_ids.is_empty() {
+            bail!("a post can carry a poll or images, not both");
+        }
+        if new.text.trim().is_empty() && new.media_ids.is_empty() {
+            bail!("a post needs text or an image");
+        }
+        if let Some((options, seconds, _)) = &new.poll {
+            if !(2..=4).contains(&options.len()) || options.iter().any(|o| o.trim().is_empty() || o.chars().count() > 50) {
+                bail!("a poll needs 2 to 4 options of up to 50 characters each");
+            }
+            if !(300..=2_629_746).contains(seconds) {
+                bail!("a poll must run between 5 minutes and 1 month");
+            }
+        }
+        let in_reply_to = match &new.in_reply_to_id {
+            Some(id) => {
+                let parent = self.post(id)?.with_context(|| format!("no post {id} to reply to"))?;
+                Some(self.post_uri(&parent.username, &parent.id))
+            }
+            None => None,
+        };
+
+        let mut links = HashMap::new();
+        let mut mentions = Vec::new();
+        let mut tags = Vec::new();
+        for (user, domain) in text::find_mentions(&new.text) {
+            let handle = format!("{user}@{domain}");
+            let found = if domain.eq_ignore_ascii_case(&self.domain) {
+                self.local_actor(&user)?.map(|a| (self.actor_uri(&a.username), format!("{}/@{}", self.base(), a.username)))
+            } else {
+                self.resolve_mention(&user, &domain).await.ok().map(|r| (r.uri, r.url))
+            };
+            if let Some((uri, url)) = found {
+                links.insert(handle.clone(), url);
+                tags.push(json!({ "type": "Mention", "href": uri, "name": format!("@{handle}") }));
+                mentions.push(uri);
+            }
+        }
+        let formatted = text::format(&new.text, &self.base(), &links);
+        for tag in &formatted.hashtags {
+            tags.push(json!({ "type": "Hashtag", "href": format!("{}/tags/{}", self.base(), tag.to_lowercase()), "name": format!("#{tag}") }));
+        }
+
+        let id = new_id();
+        {
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO posts (id, actor_id, content, created_at, in_reply_to, tags, mentions) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, actor.id, formatted.html, now(), in_reply_to, json!(tags).to_string(), json!(mentions).to_string()],
+            )?;
+            for media_id in new.media_ids.iter().take(4) {
+                let attached = tx.execute(
+                    "UPDATE media SET post_id = ?1 WHERE id = ?2 AND actor_id = ?3 AND post_id IS NULL",
+                    params![id, media_id, actor.id],
+                )?;
+                if attached == 0 {
+                    bail!("upload {media_id} does not exist or is already on a post");
+                }
+            }
+            if let Some((options, seconds, multiple)) = &new.poll {
+                tx.execute(
+                    "INSERT INTO polls (post_id, options, multiple, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![id, json!(options).to_string(), multiple, unix() + seconds],
+                )?;
+            }
+            tx.commit()?;
+        }
+        let post = self.post(&id)?.context("post vanished after saving")?;
+        let servers = self.fan_out(&post, &self.activity_json("Create", &post)?)?;
+        Ok((post, servers))
     }
 
     async fn signed_post(&self, actor: &LocalActor, inbox: &str, body: &[u8]) -> Result<(u16, String)> {
@@ -216,15 +490,14 @@ impl App {
     async fn remote_actor(&self, uri: &str, fresh: bool) -> Result<RemoteActor> {
         let uri = uri.split('#').next().unwrap_or(uri);
         if !fresh {
-            let cutoff = chrono::Utc::now().timestamp() - 86_400;
             let cached = self
                 .db
                 .lock()
                 .unwrap()
                 .query_row(
-                    "SELECT uri, public_pem, inbox FROM remote_actors WHERE uri = ?1 AND fetched_at > ?2",
-                    params![uri, cutoff],
-                    |r| Ok(RemoteActor { uri: r.get(0)?, public_pem: r.get(1)?, inbox: r.get(2)? }),
+                    "SELECT uri, public_pem, inbox, coalesce(url, uri) FROM remote_actors WHERE uri = ?1 AND fetched_at > ?2",
+                    params![uri, unix() - 86_400],
+                    |r| Ok(RemoteActor { uri: r.get(0)?, public_pem: r.get(1)?, inbox: r.get(2)?, url: r.get(3)? }),
                 )
                 .optional()?;
             if let Some(actor) = cached {
@@ -244,22 +517,20 @@ impl App {
             bail!("{uri} answered {}", res.status());
         }
         let doc: Value = res.json().await.context("actor document is not JSON")?;
+        let id = doc["id"].as_str().context("actor has no id")?.to_string();
         let actor = RemoteActor {
-            uri: doc["id"].as_str().context("actor has no id")?.to_string(),
             public_pem: doc["publicKey"]["publicKeyPem"].as_str().context("actor has no public key")?.to_string(),
-            inbox: doc["endpoints"]["sharedInbox"]
-                .as_str()
-                .or(doc["inbox"].as_str())
-                .context("actor has no inbox")?
-                .to_string(),
+            inbox: doc["endpoints"]["sharedInbox"].as_str().or(doc["inbox"].as_str()).context("actor has no inbox")?.to_string(),
+            url: doc["url"].as_str().filter(|u| safe_url(u).is_ok()).unwrap_or(&id).to_string(),
+            uri: id,
         };
         // The document must describe the URL we asked for, on that URL's own host.
         if safe_url(&actor.uri)?.host_str() != url.host_str() {
             bail!("actor id {} is not on {}", actor.uri, url.host_str().unwrap_or(""));
         }
         self.db.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO remote_actors (uri, public_pem, inbox, fetched_at) VALUES (?1, ?2, ?3, ?4)",
-            params![actor.uri, actor.public_pem, actor.inbox, chrono::Utc::now().timestamp()],
+            "INSERT OR REPLACE INTO remote_actors (uri, public_pem, inbox, url, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![actor.uri, actor.public_pem, actor.inbox, actor.url, unix()],
         )?;
         Ok(actor)
     }
@@ -271,10 +542,6 @@ impl App {
         )?;
         Ok(())
     }
-}
-
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// Only fetch from or deliver to public HTTPS hosts named by a domain, never an IP address or
@@ -339,7 +606,7 @@ async fn followers_doc(State(app): State<Arc<App>>, Path(username): Path<String>
         .query_row("SELECT count(*) FROM followers WHERE actor_id = ?1", params![a.id], |r| r.get(0))
         .unwrap_or(0);
     ap(json!({
-        "@context": "https://www.w3.org/ns/activitystreams",
+        "@context": AP_CONTEXT,
         "id": format!("{}/followers", app.actor_uri(&a.username)),
         "type": "OrderedCollection",
         "totalItems": count,
@@ -348,49 +615,104 @@ async fn followers_doc(State(app): State<Arc<App>>, Path(username): Path<String>
 
 async fn outbox_doc(State(app): State<Arc<App>>, Path(username): Path<String>) -> Response {
     let Ok(Some(a)) = app.local_actor(&username) else { return not_found() };
-    let (total, recent): (i64, Vec<(String, String, String)>) = {
-        let db = app.db.lock().unwrap();
-        let total = db.query_row("SELECT count(*) FROM posts WHERE actor_id = ?1", params![a.id], |r| r.get(0)).unwrap_or(0);
-        let mut q = db
-            .prepare("SELECT id, content, created_at FROM posts WHERE actor_id = ?1 ORDER BY id DESC LIMIT 20")
-            .unwrap();
-        let rows = q
-            .query_map(params![a.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .and_then(|rows| rows.collect())
-            .unwrap_or_default();
-        (total, rows)
+    let build = || -> Result<Value> {
+        let total: i64 =
+            app.db.lock().unwrap().query_row("SELECT count(*) FROM posts WHERE actor_id = ?1", params![a.id], |r| r.get(0))?;
+        let recent = app.posts_where("p.actor_id = ?1 ORDER BY p.id DESC LIMIT 20", params![a.id])?;
+        let items = recent.iter().map(|p| app.activity_json("Create", p)).collect::<Result<Vec<_>>>()?;
+        Ok(json!({
+            "@context": AP_CONTEXT,
+            "id": format!("{}/outbox", app.actor_uri(&a.username)),
+            "type": "OrderedCollection",
+            "totalItems": total,
+            "orderedItems": items,
+        }))
     };
-    let items: Vec<Value> = recent.iter().map(|(id, content, at)| app.create_json(&a.username, id, content, at)).collect();
-    ap(json!({
-        "@context": "https://www.w3.org/ns/activitystreams",
-        "id": format!("{}/outbox", app.actor_uri(&a.username)),
-        "type": "OrderedCollection",
-        "totalItems": total,
-        "orderedItems": items,
-    }))
+    build().map(ap).unwrap_or_else(failure)
 }
 
 async fn status_doc(State(app): State<Arc<App>>, Path((username, id)): Path<(String, String)>) -> Response {
-    let Ok(Some(a)) = app.local_actor(&username) else { return not_found() };
-    let row: Option<(String, String)> = app
-        .db
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT content, created_at FROM posts WHERE id = ?1 AND actor_id = ?2",
-            params![id, a.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .unwrap_or(None);
-    match row {
-        Some((content, at)) => {
-            let mut note = app.note_json(&a.username, &id, &content, &at);
-            note["@context"] = json!("https://www.w3.org/ns/activitystreams");
-            ap(note)
+    let found = app.post(&id).and_then(|p| match p {
+        Some(p) if p.username.eq_ignore_ascii_case(&username) => app.object_json(&p).map(Some),
+        _ => Ok(None),
+    });
+    match found {
+        Ok(Some(mut object)) => {
+            object["@context"] = json!(AP_CONTEXT);
+            ap(object)
         }
-        None => not_found(),
+        Ok(None) => not_found(),
+        Err(e) => failure(e),
     }
+}
+
+/// Uploaded files, named by the server (`<id>.<ext>`), so the name is safe to join to the folder.
+async fn media_file(State(app): State<Arc<App>>, Path(file): Path<String>) -> Response {
+    if file.is_empty() || !file.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') || file.starts_with('.') {
+        return not_found();
+    }
+    let mime: Option<String> =
+        app.db.lock().unwrap().query_row("SELECT mime FROM media WHERE file = ?1", params![file], |r| r.get(0)).optional().unwrap_or(None);
+    let (Some(mime), Ok(bytes)) = (mime, tokio::fs::read(app.media_dir.join(&file)).await) else { return not_found() };
+    ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=31536000, immutable".into())], bytes).into_response()
+}
+
+/// `/@name` and `/@name/<id>`: the addresses people share. Other servers asking for JSON get
+/// the ActivityPub object; browsers get a plain page until the Angular app replaces it.
+async fn profile_pages(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
+    let Some(rest) = uri.path().strip_prefix("/@") else { return not_found() };
+    let (username, post_id) = match rest.split_once('/') {
+        Some((u, id)) => (u, Some(id)),
+        None => (rest, None),
+    };
+    let wants_json = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("json"));
+    let Ok(Some(actor)) = app.local_actor(username) else { return not_found() };
+    let page = |title: &str, posts: &[Post]| -> Result<Response> {
+        let mut body = String::new();
+        for p in posts {
+            let images: String = app
+                .attachments(&p.id)?
+                .iter()
+                .map(|(_, file, _, alt)| format!(r#"<img src="{}" alt="{}" style="max-width:100%">"#, app.media_url(file), text::escape_html(alt)))
+                .collect();
+            let poll = match app.poll(&p.id)? {
+                Some(poll) => {
+                    let rows: String =
+                        poll.options.iter().zip(&poll.votes).map(|(o, v)| format!("<li>{} ({v})</li>", text::escape_html(o))).collect();
+                    format!("<ul>{rows}</ul>")
+                }
+                None => String::new(),
+            };
+            body.push_str(&format!(
+                r#"<article>{}{images}{poll}<p><a href="{}/@{}/{}"><time>{}</time></a></p></article><hr>"#,
+                p.content, app.base(), p.username, p.id, p.created_at
+            ));
+        }
+        let html = format!(
+            r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{}</title></head><body style="font-family:system-ui;max-width:40rem;margin:2rem auto;padding:0 1rem"><h1>{} <small>@{}@{}</small></h1>{body}</body></html>"#,
+            text::escape_html(title),
+            text::escape_html(&actor.name),
+            actor.username,
+            app.domain
+        );
+        Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response())
+    };
+    let result = match post_id {
+        None if wants_json => Ok(ap(app.actor_json(&actor))),
+        None => app
+            .posts_where("p.actor_id = ?1 ORDER BY p.id DESC LIMIT 40", params![actor.id])
+            .and_then(|posts| page(&format!("{} (@{}@{})", actor.name, actor.username, app.domain), &posts)),
+        Some(id) => match app.post(id) {
+            Ok(Some(p)) if p.actor_id == actor.id && wants_json => app.object_json(&p).map(|mut o| {
+                o["@context"] = json!(AP_CONTEXT);
+                ap(o)
+            }),
+            Ok(Some(p)) if p.actor_id == actor.id => page(&format!("{} on {}", actor.name, app.domain), &[p]),
+            Ok(_) => Ok(not_found()),
+            Err(e) => Err(e),
+        },
+    };
+    result.unwrap_or_else(failure)
 }
 
 async fn nodeinfo_links(State(app): State<Arc<App>>) -> Response {
@@ -467,41 +789,121 @@ async fn inbox(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap, body: 
 fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value) -> Result<()> {
     let object = &activity["object"];
     let object_id = object.as_str().or(object["id"].as_str()).unwrap_or("");
+    let local_actor = |uri: &str| app.local_username(uri).and_then(|u| app.local_actor(&u).ok().flatten());
+    let interact = |post_id: &str, kind: &str, reference: &str| -> Result<()> {
+        app.db.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO interactions (post_id, actor, kind, ref) VALUES (?1, ?2, ?3, ?4)",
+            params![post_id, remote.uri, kind, reference],
+        )?;
+        Ok(())
+    };
     match kind {
         "Follow" => {
-            let Some(local) = app.local_username(object_id).and_then(|u| app.local_actor(&u).ok().flatten()) else {
-                return Ok(());
-            };
+            let Some(local) = local_actor(object_id) else { return Ok(()) };
             app.add_follower(local.id, remote)?;
             let me = app.actor_uri(&local.username);
             let accept = json!({
-                "@context": "https://www.w3.org/ns/activitystreams",
+                "@context": AP_CONTEXT,
                 "id": format!("{me}#accepts/follows/{}", rand::random::<u64>()),
                 "type": "Accept",
                 "actor": me,
                 "object": activity,
             });
-            app.enqueue(local.id, &remote.inbox, &accept)?;
+            return app.enqueue(local.id, &remote.inbox, &accept);
         }
-        "Undo" if object["type"] == "Follow" => {
-            let target = object["object"].as_str().unwrap_or("");
-            if let Some(local) = app.local_username(target).and_then(|u| app.local_actor(&u).ok().flatten()) {
-                app.db.lock().unwrap().execute(
-                    "DELETE FROM followers WHERE actor_id = ?1 AND uri = ?2",
-                    params![local.id, remote.uri],
-                )?;
+        "Undo" => {
+            let target = object["object"].as_str().or(object["object"]["id"].as_str()).unwrap_or("");
+            match object["type"].as_str() {
+                Some("Follow") => {
+                    if let Some(local) = local_actor(target) {
+                        app.db.lock().unwrap().execute(
+                            "DELETE FROM followers WHERE actor_id = ?1 AND uri = ?2",
+                            params![local.id, remote.uri],
+                        )?;
+                    }
+                }
+                Some(undone @ ("Like" | "Announce")) => {
+                    if let Some(post_id) = app.local_post_id(target) {
+                        let kind = if undone == "Like" { "like" } else { "boost" };
+                        app.db.lock().unwrap().execute(
+                            "DELETE FROM interactions WHERE post_id = ?1 AND actor = ?2 AND kind = ?3",
+                            params![post_id, remote.uri, kind],
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        "Like" | "Announce" => {
+            if let Some(post_id) = app.local_post_id(object_id) {
+                return interact(&post_id, if kind == "Like" { "like" } else { "boost" }, "");
             }
         }
-        "Delete" if object_id == remote.uri => {
-            app.db.lock().unwrap().execute("DELETE FROM followers WHERE uri = ?1", params![remote.uri])?;
+        "Delete" => {
+            let db = app.db.lock().unwrap();
+            if object_id == remote.uri {
+                db.execute("DELETE FROM followers WHERE uri = ?1", params![remote.uri])?;
+                db.execute("DELETE FROM interactions WHERE actor = ?1", params![remote.uri])?;
+            } else {
+                db.execute("DELETE FROM interactions WHERE actor = ?1 AND kind = 'reply' AND ref = ?2", params![remote.uri, object_id])?;
+            }
+            return Ok(());
         }
-        _ => {
-            // Posts, boosts, likes and replies: kept for the reading side to use.
-            app.db.lock().unwrap().execute(
-                "INSERT OR IGNORE INTO received (activity_id, actor, type, body, received_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![activity["id"].as_str(), remote.uri, kind, activity.to_string(), now()],
-            )?;
+        "Create" => {
+            if let Some(post_id) = object["inReplyTo"].as_str().and_then(|uri| app.local_post_id(uri)) {
+                // Mastodon sends a poll vote as a Note with no content, named after the option.
+                let vote = object["name"].as_str().filter(|_| object["content"].as_str().unwrap_or("").is_empty());
+                match (vote, app.poll(&post_id)?) {
+                    (Some(option), Some(poll)) => {
+                        let choice = poll.options.iter().position(|o| o == option);
+                        if let (Some(choice), true) = (choice, poll.expires_at > unix()) {
+                            let db = app.db.lock().unwrap();
+                            if !poll.multiple {
+                                db.execute("DELETE FROM poll_votes WHERE post_id = ?1 AND actor = ?2", params![post_id, remote.uri])?;
+                            }
+                            db.execute(
+                                "INSERT OR IGNORE INTO poll_votes (post_id, actor, choice) VALUES (?1, ?2, ?3)",
+                                params![post_id, remote.uri, choice as i64],
+                            )?;
+                            db.execute("UPDATE polls SET dirty = 1 WHERE post_id = ?1", params![post_id])?;
+                        }
+                        return Ok(());
+                    }
+                    _ => interact(&post_id, "reply", object_id)?,
+                }
+            }
         }
+        _ => {}
+    }
+    // Posts, boosts, likes and replies are also kept whole, for the reading side to use.
+    app.db.lock().unwrap().execute(
+        "INSERT OR IGNORE INTO received (activity_id, actor, type, body, received_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![activity["id"].as_str(), remote.uri, kind, activity.to_string(), now()],
+    )?;
+    Ok(())
+}
+
+/// Tells followers a poll's new tallies: at most once a minute while votes arrive, and once
+/// more when it closes.
+fn queue_poll_updates(app: &App) -> Result<()> {
+    let due: Vec<(String, bool)> = {
+        let db = app.db.lock().unwrap();
+        let mut q = db.prepare(
+            "SELECT post_id, expires_at <= ?1 FROM polls
+             WHERE (dirty = 1 AND update_sent_at <= ?1 - 60) OR (expires_at <= ?1 AND closed_sent = 0)",
+        )?;
+        let rows = q.query_map(params![unix()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for (post_id, closed) in due {
+        if let Some(post) = app.post(&post_id)? {
+            app.fan_out(&post, &app.activity_json("Update", &post)?)?;
+        }
+        app.db.lock().unwrap().execute(
+            "UPDATE polls SET dirty = 0, update_sent_at = ?2, closed_sent = closed_sent OR ?3 WHERE post_id = ?1",
+            params![post_id, unix(), closed],
+        )?;
     }
     Ok(())
 }
@@ -509,16 +911,27 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
 /// Sends queued activities, retrying failures with a growing delay (1 min, 2, 4 ... up to
 /// about 8.5 hours in total) before giving up on that delivery.
 async fn delivery_worker(app: Arc<App>) {
+    // For rehearsing a migration beside the live server: everything works and is queued, but
+    // nothing is sent, so other servers never hear from the copy.
+    let sending = !std::env::var("MINISTODON_DELIVERY").is_ok_and(|v| v.eq_ignore_ascii_case("off"));
+    if !sending {
+        eprintln!("MINISTODON_DELIVERY=off: outgoing activities are queued, not sent");
+    }
     loop {
+        if let Err(e) = queue_poll_updates(&app) {
+            eprintln!("poll update failed: {e:#}");
+        }
+        if !sending {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
         let due: Vec<(i64, i64, String, String, i64)> = {
             let db = app.db.lock().unwrap();
             let mut q = db
                 .prepare("SELECT id, actor_id, inbox, body, attempts FROM deliveries WHERE done = 0 AND next_attempt_at <= ?1 ORDER BY id LIMIT 20")
                 .unwrap();
             let rows = q
-                .query_map(params![chrono::Utc::now().timestamp()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
+                .query_map(params![unix()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .and_then(|rows| rows.collect())
                 .unwrap_or_default();
             rows
@@ -537,7 +950,7 @@ async fn delivery_worker(app: Arc<App>) {
             // 4xx other than rate limiting means the receiver will never take it.
             let hopeless = result.starts_with('4') && !result.starts_with("429");
             let done = ok || hopeless || attempts + 1 >= MAX_ATTEMPTS;
-            let next = chrono::Utc::now().timestamp() + 60 * (1 << attempts.min(9));
+            let next = unix() + 60 * (1 << attempts.min(9));
             if !ok {
                 eprintln!("delivery {id} to {inbox} failed (attempt {}): {result}", attempts + 1);
             }
@@ -552,6 +965,7 @@ async fn delivery_worker(app: Arc<App>) {
 
 async fn serve(app: Arc<App>) -> Result<()> {
     let port: u16 = std::env::var("MINISTODON_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(11770);
+    tokio::fs::create_dir_all(&app.media_dir).await.with_context(|| format!("creating {}", app.media_dir.display()))?;
     let router = Router::new()
         .route("/health", get(|| async { "OK" }))
         .route("/.well-known/webfinger", get(webfinger))
@@ -563,6 +977,12 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/users/{username}/outbox", get(outbox_doc))
         .route("/users/{username}/followers", get(followers_doc))
         .route("/users/{username}/statuses/{id}", get(status_doc))
+        .route("/media/{file}", get(media_file))
+        .route("/api/v1/accounts/verify_credentials", get(api::verify_credentials))
+        .route("/api/v1/statuses", post(api::create_status))
+        .route("/api/v1/statuses/{id}", get(api::get_status))
+        .route("/api/v2/media", post(api::upload_media).layer(DefaultBodyLimit::max(api::MAX_UPLOAD + 64 * 1024)))
+        .fallback(get(profile_pages))
         .with_state(app.clone());
     tokio::spawn(delivery_worker(app.clone()));
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
@@ -580,13 +1000,18 @@ const USAGE: &str = "usage:
   ministodon actor create <username> [display name]
   ministodon actor import <username> <private-key.pem> [display name]   keep an existing account's key
   ministodon actor list
+  ministodon token create <username> [label]   access token for apps that speak Mastodon's API; shown once
+  ministodon token list
+  ministodon token revoke <username> <label>
   ministodon post <username> <text>
   ministodon follower add <username> <remote actor url>                 e.g. from a Mastodon backup
   ministodon follower list <username>
   ministodon probe <username> <inbox url>      send one signed post straight to an inbox, print the answer
   ministodon queue                             pending and failed deliveries
 
-environment: MINISTODON_DOMAIN (required), MINISTODON_DB (default ministodon.sqlite), MINISTODON_PORT (default 11770)";
+environment: MINISTODON_DOMAIN (required), MINISTODON_DB (default ministodon.sqlite),
+  MINISTODON_MEDIA (default: media/ beside the database), MINISTODON_PORT (default 11770),
+  MINISTODON_DELIVERY=off to queue outgoing activities without sending them";
 
 fn need_actor(app: &App, username: &str) -> Result<LocalActor> {
     app.local_actor(username)?.with_context(|| format!("no local account named {username}"))
@@ -624,10 +1049,35 @@ async fn run(args: Vec<String>) -> Result<()> {
                 println!("{username}\t{posts} posts\t{followers} followers");
             }
         }
+        ["token", "create", username, rest @ ..] => {
+            let actor = need_actor(&app, username)?;
+            let label = if rest.is_empty() { "default".to_string() } else { rest.join(" ") };
+            // Only the hash is stored, so the token cannot be read back out of the database.
+            let token: String = (0..4).map(|_| format!("{:016x}", rand::random::<u64>())).collect();
+            app.db.lock().unwrap().execute(
+                "INSERT INTO tokens (hash, actor_id, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![sha256_hex(&token), actor.id, label, now()],
+            )?;
+            println!("{token}");
+        }
+        ["token", "list"] => {
+            let db = app.db.lock().unwrap();
+            let mut q = db.prepare("SELECT a.username, t.label, t.created_at FROM tokens t JOIN actors a ON a.id = t.actor_id ORDER BY t.created_at")?;
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                let (username, label, created) = row?;
+                println!("{username}\t{label}\t{created}");
+            }
+        }
+        ["token", "revoke", username, label @ ..] if !label.is_empty() => {
+            let actor = need_actor(&app, username)?;
+            let removed =
+                app.db.lock().unwrap().execute("DELETE FROM tokens WHERE actor_id = ?1 AND label = ?2", params![actor.id, label.join(" ")])?;
+            println!("{removed} token(s) revoked");
+        }
         ["post", username, text @ ..] if !text.is_empty() => {
             let actor = need_actor(&app, username)?;
-            let (id, inboxes) = app.publish(&actor, &text.join(" "))?;
-            println!("{}/statuses/{id} queued for {inboxes} server(s)", app.actor_uri(&actor.username));
+            let (post, servers) = app.publish(&actor, NewPost { text: text.join(" "), ..Default::default() }).await?;
+            println!("{} queued for {servers} server(s)", app.post_uri(&post.username, &post.id));
         }
         ["follower", "add", username, uri] => {
             let actor = need_actor(&app, username)?;
@@ -646,13 +1096,8 @@ async fn run(args: Vec<String>) -> Result<()> {
         }
         ["probe", username, inbox] => {
             let actor = need_actor(&app, username)?;
-            let (id, _) = app.publish(&actor, "Ministodon signature probe.")?;
-            let (content, at): (String, String) = app.db.lock().unwrap().query_row(
-                "SELECT content, created_at FROM posts WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let body = app.create_json(&actor.username, &id, &content, &at).to_string();
+            let (post, _) = app.publish(&actor, NewPost { text: "Ministodon signature probe.".into(), ..Default::default() }).await?;
+            let body = app.activity_json("Create", &post)?.to_string();
             let (status, text) = app.signed_post(&actor, inbox, body.as_bytes()).await?;
             println!("{inbox} answered {status} {text}");
         }
@@ -684,8 +1129,33 @@ async fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// An in-memory server for tests, with one account named `alice`.
+    pub(crate) fn test_app() -> (Arc<App>, LocalActor) {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        let media_dir = std::env::temp_dir().join(format!("ministodon-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let app = Arc::new(App { domain: "mini.test".into(), media_dir, db: Mutex::new(db), http: reqwest::Client::new() });
+        let key = sig::generate_key().unwrap();
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO actors (username, name, private_pem, public_pem, created_at) VALUES ('alice', 'Alice', ?1, ?2, ?3)",
+                params![key, sig::public_pem(&key).unwrap(), now()],
+            )
+            .unwrap();
+        let alice = app.local_actor("alice").unwrap().unwrap();
+        (app, alice)
+    }
+
+    fn remote(name: &str) -> RemoteActor {
+        let uri = format!("https://far.test/users/{name}");
+        RemoteActor { public_pem: String::new(), inbox: "https://far.test/inbox".into(), url: uri.clone(), uri }
+    }
 
     #[test]
     fn only_public_https_hosts_are_contacted() {
@@ -704,7 +1174,106 @@ mod tests {
     }
 
     #[test]
-    fn html_in_posts_is_escaped() {
-        assert_eq!(escape_html(r#"<b a="1">&"#), "&lt;b a=&quot;1&quot;&gt;&amp;");
+    fn migrations_bring_an_old_database_up_to_date() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(MIGRATIONS[0]).unwrap();
+        db.execute("INSERT INTO posts (id, actor_id, content, created_at) VALUES ('1', 1, '<p>old</p>', 'then')", []).unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let (tags, version): (String, usize) =
+            (db.query_row("SELECT tags FROM posts", [], |r| r.get(0)).unwrap(), db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap());
+        assert_eq!((tags.as_str(), version), ("[]", MIGRATIONS.len()));
+    }
+
+    #[tokio::test]
+    async fn a_thread_federates_as_replies_and_goes_to_each_follower_server_once() {
+        let (app, alice) = test_app();
+        app.add_follower(alice.id, &remote("bob")).unwrap();
+        app.add_follower(alice.id, &remote("carol")).unwrap();
+        let (first, servers) = app.publish(&alice, NewPost { text: "one #Rust".into(), ..Default::default() }).await.unwrap();
+        assert_eq!(servers, 1, "bob and carol share one inbox");
+        let (second, _) =
+            app.publish(&alice, NewPost { text: "two".into(), in_reply_to_id: Some(first.id.clone()), ..Default::default() }).await.unwrap();
+        let note = app.object_json(&second).unwrap();
+        assert_eq!(note["inReplyTo"], json!(app.post_uri("alice", &first.id)));
+        assert_eq!(app.object_json(&first).unwrap()["tag"][0]["name"], "#Rust");
+        let queued: i64 = app.db.lock().unwrap().query_row("SELECT count(*) FROM deliveries", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 2);
+    }
+
+    #[tokio::test]
+    async fn likes_boosts_and_replies_are_counted_and_can_be_undone() {
+        let (app, alice) = test_app();
+        let (post, _) = app.publish(&alice, NewPost { text: "hello".into(), ..Default::default() }).await.unwrap();
+        let uri = app.post_uri("alice", &post.id);
+        let bob = remote("bob");
+        let like = json!({ "id": "https://far.test/l/1", "type": "Like", "object": uri });
+        handle_activity(&app, &bob, "Like", &like).unwrap();
+        handle_activity(&app, &bob, "Like", &like).unwrap();
+        handle_activity(&app, &bob, "Announce", &json!({ "id": "https://far.test/a/1", "type": "Announce", "object": uri })).unwrap();
+        let reply = json!({ "id": "https://far.test/c/1", "type": "Create",
+            "object": { "id": "https://far.test/n/1", "type": "Note", "content": "<p>hi</p>", "inReplyTo": uri } });
+        handle_activity(&app, &bob, "Create", &reply).unwrap();
+        assert_eq!(api::counts(&app, &post.id).unwrap(), (1, 1, 1));
+        handle_activity(&app, &bob, "Undo", &json!({ "type": "Undo", "object": { "type": "Like", "object": uri } })).unwrap();
+        handle_activity(&app, &bob, "Delete", &json!({ "type": "Delete", "object": "https://far.test/n/1" })).unwrap();
+        assert_eq!(api::counts(&app, &post.id).unwrap(), (0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn poll_votes_are_tallied_and_followers_get_an_update() {
+        let (app, alice) = test_app();
+        app.add_follower(alice.id, &remote("bob")).unwrap();
+        let poll = Some((vec!["Tabs".to_string(), "Spaces".to_string()], 3600, false));
+        let (post, _) = app.publish(&alice, NewPost { text: "Which?".into(), poll, ..Default::default() }).await.unwrap();
+        let uri = app.post_uri("alice", &post.id);
+        let vote = |who: &str, option: &str| {
+            let activity = json!({ "id": format!("https://far.test/v/{who}/{option}"), "type": "Create",
+                "object": { "id": format!("https://far.test/vn/{who}/{option}"), "type": "Note", "name": option, "inReplyTo": uri } });
+            handle_activity(&app, &remote(who), "Create", &activity).unwrap();
+        };
+        vote("bob", "Tabs");
+        vote("bob", "Spaces"); // single choice: replaces bob's earlier vote
+        vote("carol", "Spaces");
+        vote("dave", "Neither"); // not an option: ignored
+        let question = app.object_json(&post).unwrap();
+        assert_eq!(question["type"], "Question");
+        assert_eq!(question["oneOf"][0]["replies"]["totalItems"], 0);
+        assert_eq!(question["oneOf"][1]["replies"]["totalItems"], 2);
+        assert_eq!(question["votersCount"], 2);
+        assert_eq!(api::counts(&app, &post.id).unwrap().2, 0, "votes are not replies");
+
+        let updates = || -> i64 {
+            app.db.lock().unwrap().query_row("SELECT count(*) FROM deliveries WHERE body LIKE '%\"type\":\"Update\"%'", [], |r| r.get(0)).unwrap()
+        };
+        queue_poll_updates(&app).unwrap();
+        queue_poll_updates(&app).unwrap();
+        assert_eq!(updates(), 1, "one update for the burst of votes");
+        // Once it closes, late votes are ignored and followers get the final tallies once.
+        app.db.lock().unwrap().execute("UPDATE polls SET expires_at = ?1", params![unix() - 1]).unwrap();
+        vote("erin", "Tabs");
+        queue_poll_updates(&app).unwrap();
+        queue_poll_updates(&app).unwrap();
+        assert_eq!(updates(), 2);
+        let closed = app.object_json(&post).unwrap();
+        assert!(closed["closed"].is_string());
+        assert_eq!(closed["oneOf"][0]["replies"]["totalItems"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_post_rejects_a_poll_with_images_and_bad_polls() {
+        let (app, alice) = test_app();
+        let poll = |options: &[&str], seconds| Some((options.iter().map(|s| s.to_string()).collect(), seconds, false));
+        let try_post = |new: NewPost| {
+            let (app, alice) = (app.clone(), &alice);
+            async move { app.publish(alice, new).await.is_ok() }
+        };
+        assert!(!try_post(NewPost { text: "x".into(), poll: poll(&["a"], 3600), ..Default::default() }).await);
+        assert!(!try_post(NewPost { text: "x".into(), poll: poll(&["a", "b"], 10), ..Default::default() }).await);
+        assert!(!try_post(NewPost { text: "x".into(), poll: poll(&["a", "b"], 3600), media_ids: vec!["1".into()], ..Default::default() }).await);
+        assert!(!try_post(NewPost { text: "  ".into(), ..Default::default() }).await);
+        assert!(!try_post(NewPost { text: "x".into(), media_ids: vec!["nope".into()], ..Default::default() }).await);
+        let stored: i64 = app.db.lock().unwrap().query_row("SELECT count(*) FROM posts", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 0, "a refused post leaves nothing behind");
     }
 }
