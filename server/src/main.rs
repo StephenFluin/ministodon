@@ -66,15 +66,20 @@ const MIGRATIONS: &[&str] = &[
        dirty INTEGER NOT NULL DEFAULT 0, update_sent_at INTEGER NOT NULL DEFAULT 0, closed_sent INTEGER NOT NULL DEFAULT 0);
      CREATE TABLE poll_votes (
        post_id TEXT NOT NULL, actor TEXT NOT NULL, choice INTEGER NOT NULL, UNIQUE (post_id, actor, choice));",
+    // Password sign-in for the web app.
+    "ALTER TABLE actors ADD COLUMN password_hash TEXT;",
 ];
 
 struct App {
     domain: String,
     media_dir: PathBuf,
     /// The built Angular app. Without it only the API and federation endpoints answer.
-    web_dir: PathBuf,
+    /// Serve the web app from this folder, not the copy built into the binary.
+    web_dir: Option<PathBuf>,
     db: Mutex<Connection>,
     http: reqwest::Client,
+    /// Recent failed sign-ins per username: how many, and until when further tries are refused.
+    sign_in_failures: Mutex<HashMap<String, (u32, i64)>>,
 }
 
 struct LocalActor {
@@ -165,8 +170,8 @@ impl App {
             .timeout(Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::limited(3))
             .build()?;
-        let web_dir = PathBuf::from(std::env::var("MINISTODON_WEB").unwrap_or_else(|_| "web".into()));
-        Ok(Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http }))
+        let web_dir = std::env::var("MINISTODON_WEB").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
+        Ok(Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http, sign_in_failures: Mutex::default() }))
     }
 
     fn base(&self) -> String {
@@ -538,6 +543,25 @@ impl App {
         Ok(actor)
     }
 
+    /// Makes an access token for an account. Only its hash is stored, so it cannot be read
+    /// back out of the database; the caller shows it once.
+    fn issue_token(&self, actor_id: i64, label: &str) -> Result<String> {
+        let token: String = (0..4).map(|_| format!("{:016x}", rand::random::<u64>())).collect();
+        self.db.lock().unwrap().execute(
+            "INSERT INTO tokens (hash, actor_id, label, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![sha256_hex(&token), actor_id, label, now()],
+        )?;
+        Ok(token)
+    }
+
+    /// One file of the web app: from MINISTODON_WEB if set, else from the copy in the binary.
+    async fn web_file(&self, name: &str) -> Option<Vec<u8>> {
+        match &self.web_dir {
+            Some(dir) => tokio::fs::read(dir.join(name)).await.ok(),
+            None => WebApp::get(name).map(|f| f.data.into_owned()),
+        }
+    }
+
     fn add_follower(&self, actor_id: i64, remote: &RemoteActor) -> Result<()> {
         self.db.lock().unwrap().execute(
             "INSERT OR REPLACE INTO followers (actor_id, uri, inbox, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -753,17 +777,17 @@ async fn web(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Respo
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let plain = |s: &&str| !s.is_empty() && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
     if segments.iter().all(plain) && segments.last().is_some_and(|s| s.contains('.')) {
-        return match tokio::fs::read(app.web_dir.join(segments.join("/"))).await {
+        return match app.web_file(&segments.join("/")).await {
             // Built files carry a content hash in their name, so they never change.
-            Ok(bytes) => {
+            Some(bytes) => {
                 let hashed = segments.last().is_some_and(|s| s.matches(['-', '.']).count() >= 2 && !s.ends_with(".html"));
                 let cache = if hashed { "public, max-age=31536000, immutable" } else { "no-cache" };
                 ([(header::CONTENT_TYPE, content_type(segments.last().unwrap())), (header::CACHE_CONTROL, cache)], bytes).into_response()
             }
-            Err(_) => not_found(),
+            None => not_found(),
         };
     }
-    let Ok(shell) = tokio::fs::read_to_string(app.web_dir.join("index.html")).await else { return not_found() };
+    let Some(shell) = app.web_file("index.html").await.and_then(|b| String::from_utf8(b).ok()) else { return not_found() };
     let html = match page_meta(&app, path) {
         Ok(Some(meta)) => match (shell.find("<title>"), shell.find("</title>")) {
             (Some(a), Some(b)) if a < b => format!("{}{meta}{}", &shell[..a], &shell[b + "</title>".len()..]),
@@ -772,7 +796,20 @@ async fn web(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Respo
         Ok(None) => shell,
         Err(e) => return failure(e),
     };
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response()
+    // The app only ever loads its own scripts, so injected markup cannot run code or reach the
+    // sign-in tokens kept in the browser. Angular adds its component styles inline.
+    let csp = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONTENT_SECURITY_POLICY, csp),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "same-origin"),
+        ],
+        html,
+    )
+        .into_response()
 }
 
 async fn nodeinfo_links(State(app): State<Arc<App>>) -> Response {
@@ -1042,6 +1079,9 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/v1/statuses", post(api::create_status))
         .route("/api/v1/statuses/{id}", get(api::get_status))
         .route("/api/v2/media", post(api::upload_media).layer(DefaultBodyLimit::max(api::MAX_UPLOAD + 64 * 1024)))
+        .route("/api/ministodon/sign_in", post(api::sign_in))
+        .route("/api/ministodon/sign_out", post(api::sign_out))
+        .route("/api/ministodon/password", post(api::change_password))
         .route("/api/v1/directory", get(api::directory))
         .route("/api/v1/accounts/lookup", get(api::lookup))
         .route("/api/v1/accounts/{id}/statuses", get(api::account_statuses))
@@ -1059,11 +1099,17 @@ async fn serve(app: Arc<App>) -> Result<()> {
     Ok(())
 }
 
+/// The built Angular app, compiled into the binary.
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../web/dist/web/browser"]
+struct WebApp;
+
 const USAGE: &str = "usage:
   ministodon serve
   ministodon actor create <username> [display name]
   ministodon actor import <username> <private-key.pem> [display name]   keep an existing account's key
   ministodon actor list
+  ministodon password set <username>           lets the account sign in on the web
   ministodon token create <username> [label]   access token for apps that speak Mastodon's API; shown once
   ministodon token list
   ministodon token revoke <username> <label>
@@ -1072,10 +1118,12 @@ const USAGE: &str = "usage:
   ministodon follower list <username>
   ministodon probe <username> <inbox url>      send one signed post straight to an inbox, print the answer
   ministodon queue                             pending and failed deliveries
+  ministodon backup <new file>                 consistent copy of the database, while running
+  ministodon version
 
 environment: MINISTODON_DOMAIN (required), MINISTODON_DB (default ministodon.sqlite),
   MINISTODON_MEDIA (default: media/ beside the database), MINISTODON_PORT (default 11770),
-  MINISTODON_WEB (the built Angular app, default web/),
+  MINISTODON_WEB (serve the web app from this folder, not the copy built into the binary),
   MINISTODON_DELIVERY=off to queue outgoing activities without sending them";
 
 fn need_actor(app: &App, username: &str) -> Result<LocalActor> {
@@ -1084,6 +1132,10 @@ fn need_actor(app: &App, username: &str) -> Result<LocalActor> {
 
 async fn run(args: Vec<String>) -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    if matches!(args.as_slice(), ["version" | "--version" | "-V"]) {
+        println!("ministodon {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let app = App::open()?;
     match args.as_slice() {
         ["serve"] => serve(app).await?,
@@ -1117,12 +1169,7 @@ async fn run(args: Vec<String>) -> Result<()> {
         ["token", "create", username, rest @ ..] => {
             let actor = need_actor(&app, username)?;
             let label = if rest.is_empty() { "default".to_string() } else { rest.join(" ") };
-            // Only the hash is stored, so the token cannot be read back out of the database.
-            let token: String = (0..4).map(|_| format!("{:016x}", rand::random::<u64>())).collect();
-            app.db.lock().unwrap().execute(
-                "INSERT INTO tokens (hash, actor_id, label, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![sha256_hex(&token), actor.id, label, now()],
-            )?;
+            let token = app.issue_token(actor.id, &label)?;
             println!("{token}");
         }
         ["token", "list"] => {
@@ -1138,6 +1185,28 @@ async fn run(args: Vec<String>) -> Result<()> {
             let removed =
                 app.db.lock().unwrap().execute("DELETE FROM tokens WHERE actor_id = ?1 AND label = ?2", params![actor.id, label.join(" ")])?;
             println!("{removed} token(s) revoked");
+        }
+        ["password", "set", username] => {
+            use std::io::IsTerminal;
+            let actor = need_actor(&app, username)?;
+            let password = if std::io::stdin().is_terminal() {
+                let first = rpassword::prompt_password(format!("New password for {}: ", actor.username))?;
+                if first != rpassword::prompt_password("Again: ")? {
+                    bail!("the two passwords differ; nothing changed");
+                }
+                first
+            } else {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                line.trim_end_matches(['\r', '\n']).to_string()
+            };
+            api::set_password(&app, actor.id, &password)?;
+            println!("password set for {}; they can now sign in on the web", actor.username);
+        }
+        ["backup", file] => {
+            // A consistent copy of the whole database, safe to take while the server runs.
+            app.db.lock().unwrap().execute("VACUUM INTO ?1", params![file]).with_context(|| format!("writing {file}"))?;
+            println!("database copied to {file}; uploads are separate, in {}", app.media_dir.display());
         }
         ["post", username, text @ ..] if !text.is_empty() => {
             let actor = need_actor(&app, username)?;
@@ -1203,7 +1272,7 @@ pub(crate) mod tests {
         migrate(&db).unwrap();
         let media_dir = std::env::temp_dir().join(format!("ministodon-test-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&media_dir).unwrap();
-        let app = Arc::new(App { domain: "mini.test".into(), web_dir: media_dir.join("web"), media_dir, db: Mutex::new(db), http: reqwest::Client::new() });
+        let app = Arc::new(App { domain: "mini.test".into(), web_dir: Some(media_dir.join("web")), media_dir, db: Mutex::new(db), http: reqwest::Client::new(), sign_in_failures: Mutex::default() });
         let key = sig::generate_key().unwrap();
         app.db
             .lock()
@@ -1328,9 +1397,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn pages_get_preview_tags_and_only_the_apps_own_files_are_served() {
         let (app, alice) = test_app();
-        std::fs::create_dir_all(&app.web_dir).unwrap();
-        std::fs::write(app.web_dir.join("index.html"), "<html><head><title>Ministodon</title></head><body></body></html>").unwrap();
-        std::fs::write(app.web_dir.join("main-ABC123.js"), "console.log(1)").unwrap();
+        let web_dir = app.web_dir.clone().unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<html><head><title>Ministodon</title></head><body></body></html>").unwrap();
+        std::fs::write(web_dir.join("main-ABC123.js"), "console.log(1)").unwrap();
         std::fs::write(app.media_dir.join("secret.txt"), "outside the app folder").unwrap();
         let (post, _) = app.publish(&alice, NewPost { text: "Tom & \"Jerry\" <3".into(), ..Default::default() }).await.unwrap();
         let fetch = |path: String, accept: &'static str| {

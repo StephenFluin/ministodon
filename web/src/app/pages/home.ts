@@ -15,7 +15,7 @@ import { Account, Api } from '../api';
           <span>
             <strong>{{ a.display_name }}</strong> <span class="muted">&#64;{{ a.username }}&#64;{{ host }}</span>
           </span>
-          <span class="muted small">{{ a.statuses_count }} posts · {{ a.followers_count }} followers</span>
+          <span class="muted small">{{ a.statuses_count }} {{ a.statuses_count === 1 ? 'post' : 'posts' }} · {{ a.followers_count }} {{ a.followers_count === 1 ? 'follower' : 'followers' }}</span>
         </a>
       } @empty {
         <p class="muted">No accounts yet.</p>

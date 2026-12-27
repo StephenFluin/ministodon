@@ -1,4 +1,13 @@
-import { Injectable, signal } from '@angular/core';
+import { Injectable, computed, signal } from '@angular/core';
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
 
 export interface Account {
   id: string;
@@ -46,48 +55,99 @@ export interface NewPoll {
   multiple: boolean;
 }
 
-const TOKEN_KEY = 'ministodon.token';
+interface Session {
+  token: string;
+  account: Account;
+}
 
-/** Talks to the server's Mastodon-shaped API. The access token lives in this browser only. */
+const SESSIONS_KEY = 'ministodon.sessions';
+const ACTIVE_KEY = 'ministodon.active';
+
+function stored(): Session[] {
+  try {
+    const list = JSON.parse(localStorage.getItem(SESSIONS_KEY) ?? '[]');
+    return Array.isArray(list) ? list.filter((s) => s?.token && s?.account?.id) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Talks to the server's Mastodon-shaped API. Several accounts can be signed in at once in
+ * this browser; one is active, and requests are made as that one.
+ */
 @Injectable({ providedIn: 'root' })
 export class Api {
-  readonly token = signal(localStorage.getItem(TOKEN_KEY) ?? '');
-  /** The signed-in account, once the token has been checked. */
-  readonly me = signal<Account | null>(null);
+  private readonly sessions = signal<Session[]>(stored());
+  private readonly activeId = signal(localStorage.getItem(ACTIVE_KEY) ?? '');
+
+  /** Every account signed in on this browser. */
+  readonly accounts = computed(() => this.sessions().map((s) => s.account));
+  private readonly active = computed(() => this.sessions().find((s) => s.account.id === this.activeId()) ?? this.sessions()[0] ?? null);
+  /** The account requests are made as, or null when nobody is signed in. */
+  readonly me = computed(() => this.active()?.account ?? null);
 
   constructor() {
-    if (this.token()) this.checkToken().catch(() => undefined);
-  }
-
-  private async call<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const headers = new Headers(init.headers);
-    if (this.token()) headers.set('authorization', `Bearer ${this.token()}`);
-    const res = await fetch(path, { ...init, headers });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error ?? `The server answered ${res.status}`);
-    return body as T;
-  }
-
-  /** Saves a token if the server accepts it; throws with the server's reason if not. */
-  async signIn(token: string): Promise<void> {
-    this.token.set(token.trim());
-    try {
-      await this.checkToken();
-      localStorage.setItem(TOKEN_KEY, this.token());
-    } catch (e) {
-      this.signOut();
-      throw e;
+    // Drop sign-ins the server no longer accepts (signed out elsewhere, or lapsed), and
+    // refresh the counts shown for the rest.
+    for (const session of this.sessions()) {
+      this.call<Account>('/api/v1/accounts/verify_credentials', {}, session.token).then(
+        (account) => this.save(this.sessions().map((s) => (s.token === session.token ? { ...s, account } : s))),
+        (e: ApiError) => e.status === 401 && this.save(this.sessions().filter((s) => s.token !== session.token)),
+      );
     }
   }
 
-  signOut(): void {
-    localStorage.removeItem(TOKEN_KEY);
-    this.token.set('');
-    this.me.set(null);
+  private save(sessions: Session[], activeId = this.activeId()): void {
+    this.sessions.set(sessions);
+    this.activeId.set(sessions.some((s) => s.account.id === activeId) ? activeId : (sessions[0]?.account.id ?? ''));
+    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
+    localStorage.setItem(ACTIVE_KEY, this.activeId());
   }
 
-  private async checkToken(): Promise<void> {
-    this.me.set(await this.call<Account>('/api/v1/accounts/verify_credentials'));
+  private async call<T>(path: string, init: RequestInit = {}, token = this.active()?.token): Promise<T> {
+    const headers = new Headers(init.headers);
+    if (token) headers.set('authorization', `Bearer ${token}`);
+    const res = await fetch(path, { ...init, headers });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new ApiError(body.error ?? `The server answered ${res.status}`, res.status);
+    return body as T;
+  }
+
+  private json(body: unknown): RequestInit {
+    return { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) };
+  }
+
+  /** Adds a signed-in account and makes it the active one. Signing in again replaces the old sign-in. */
+  private add(token: string, account: Account): void {
+    this.save([...this.sessions().filter((s) => s.account.id !== account.id), { token, account }], account.id);
+  }
+
+  async signIn(username: string, password: string): Promise<void> {
+    const res = await this.call<{ access_token: string; account: Account }>('/api/ministodon/sign_in', this.json({ username, password }), '');
+    this.add(res.access_token, res.account);
+  }
+
+  /** For accounts without a password: an access token made on the server's command line. */
+  async signInWithToken(token: string): Promise<void> {
+    token = token.trim();
+    this.add(token, await this.call<Account>('/api/v1/accounts/verify_credentials', {}, token));
+  }
+
+  switchTo(accountId: string): void {
+    this.save(this.sessions(), accountId);
+  }
+
+  /** Signs the active account out of this browser. Other signed-in accounts stay. */
+  async signOut(): Promise<void> {
+    const session = this.active();
+    if (!session) return;
+    await this.call('/api/ministodon/sign_out', { method: 'POST' }, session.token).catch(() => undefined);
+    this.save(this.sessions().filter((s) => s.token !== session.token));
+  }
+
+  changePassword(current: string, next: string): Promise<void> {
+    return this.call('/api/ministodon/password', this.json({ current_password: current, new_password: next }));
   }
 
   directory(): Promise<Account[]> {
@@ -114,10 +174,6 @@ export class Api {
   }
 
   post(status: string, opts: { mediaIds?: string[]; replyTo?: string; poll?: NewPoll } = {}): Promise<Status> {
-    return this.call('/api/v1/statuses', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ status, media_ids: opts.mediaIds ?? [], in_reply_to_id: opts.replyTo, poll: opts.poll, visibility: 'public' }),
-    });
+    return this.call('/api/v1/statuses', this.json({ status, media_ids: opts.mediaIds ?? [], in_reply_to_id: opts.replyTo, poll: opts.poll, visibility: 'public' }));
   }
 }

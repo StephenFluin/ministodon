@@ -13,6 +13,10 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub const MAX_UPLOAD: usize = 16 * 1024 * 1024;
+const WEB_SESSION: &str = "web session";
+const SESSION_DAYS: i64 = 90;
+const MAX_FAILURES: u32 = 5;
+const LOCKOUT_SECONDS: i64 = 15 * 60;
 
 fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, axum::Json(json!({ "error": message.into() }))).into_response()
@@ -26,11 +30,17 @@ fn authenticate(app: &App, headers: &HeaderMap) -> Result<LocalActor, Response> 
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or(v.strip_prefix("bearer ")))
         .ok_or_else(denied)?;
+    // Tokens made for apps last until revoked. Web sign-ins lapse after 90 days.
+    let oldest_session = crate::iso(crate::unix() - SESSION_DAYS * 86_400);
     let actor_id: Option<i64> = app
         .db
         .lock()
         .unwrap()
-        .query_row("SELECT actor_id FROM tokens WHERE hash = ?1", params![sha256_hex(token.trim())], |r| r.get(0))
+        .query_row(
+            "SELECT actor_id FROM tokens WHERE hash = ?1 AND (label != ?2 OR created_at > ?3)",
+            params![sha256_hex(token.trim()), WEB_SESSION, oldest_session],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(|e| failure(e.into()))?;
     let actor_id = actor_id.ok_or_else(denied)?;
@@ -271,6 +281,146 @@ pub async fn get_status(State(app): State<Arc<App>>, Path(id): Path<String>) -> 
     }
 }
 
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    Some(value.strip_prefix("Bearer ").or(value.strip_prefix("bearer "))?.trim().to_string())
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    use argon2::password_hash::{rand_core::OsRng, PasswordHasher, SaltString};
+    let salt = SaltString::generate(&mut OsRng);
+    Ok(argon2::Argon2::default().hash_password(password.as_bytes(), &salt).map_err(|e| anyhow::anyhow!("hashing failed: {e}"))?.to_string())
+}
+
+fn password_matches(hash: &str, password: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+    PasswordHash::new(hash).is_ok_and(|parsed| argon2::Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+}
+
+/// Stores a new password (Argon2id hash) after checking it is long enough to be worth having.
+pub fn set_password(app: &App, actor_id: i64, password: &str) -> Result<()> {
+    let length = password.chars().count();
+    if !(10..=200).contains(&length) {
+        anyhow::bail!("a password needs 10 to 200 characters");
+    }
+    app.db.lock().unwrap().execute("UPDATE actors SET password_hash = ?1 WHERE id = ?2", params![hash_password(password)?, actor_id])?;
+    Ok(())
+}
+
+/// Who is asking, for counting wrong passwords. The reverse proxy appends the address it saw to
+/// X-Forwarded-For, so the last entry is the one a client cannot make up.
+fn client(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "direct".into())
+}
+
+/// Checks a username and password. Wrong guesses are counted per username and client address:
+/// after five, that client is refused for that username for fifteen minutes whatever it sends.
+/// Counting per client means a stranger cannot lock the real owner out by guessing.
+async fn check_password(app: &Arc<App>, headers: &HeaderMap, username: &str, password: &str) -> Result<LocalActor, Response> {
+    let key = format!("{} {}", username.trim().to_lowercase(), client(headers));
+    if let Some((_, until)) = app.sign_in_failures.lock().unwrap().get(&key).filter(|(n, until)| *n >= MAX_FAILURES && *until > crate::unix()) {
+        let minutes = (until - crate::unix()) / 60 + 1;
+        return Err(error(StatusCode::TOO_MANY_REQUESTS, format!("Too many wrong passwords. Try again in {minutes} minutes.")));
+    }
+    let actor = app.local_actor(username.trim()).map_err(failure)?;
+    let stored: Option<String> = match &actor {
+        Some(a) => app
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT password_hash FROM actors WHERE id = ?1", params![a.id], |r| r.get(0))
+            .map_err(|e| failure(e.into()))?,
+        None => None,
+    };
+    // Hashing is slow on purpose, so it runs off the async threads. An unknown account is
+    // checked against a throwaway hash, so it takes as long as a real one and reveals nothing.
+    let password = password.to_string();
+    let ok = tokio::task::spawn_blocking(move || match stored {
+        Some(hash) => password_matches(&hash, &password),
+        None => {
+            static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            password_matches(DUMMY.get_or_init(|| hash_password("not a real password").unwrap_or_default()), &password);
+            false
+        }
+    })
+    .await
+    .unwrap_or(false);
+    let mut failures = app.sign_in_failures.lock().unwrap();
+    match (ok, actor) {
+        (true, Some(actor)) => {
+            failures.remove(&key);
+            Ok(actor)
+        }
+        _ => {
+            let entry = failures.entry(key).or_insert((0, 0));
+            // A lockout that has run out starts the count again.
+            if entry.0 >= MAX_FAILURES {
+                *entry = (0, 0);
+            }
+            entry.0 += 1;
+            entry.1 = crate::unix() + LOCKOUT_SECONDS;
+            // Keep the table small however many names are tried.
+            let now = crate::unix();
+            failures.retain(|_, (_, until)| *until > now);
+            Err(error(StatusCode::UNAUTHORIZED, "Wrong username or password"))
+        }
+    }
+}
+
+/// Signs in with a username and password and returns an access token for this browser.
+pub async fn sign_in(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let (Some(username), Some(password)) = (req["username"].as_str(), req["password"].as_str()) else {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "Send a username and a password");
+    };
+    let actor = match check_password(&app, &headers, username.trim_start_matches('@'), password).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let reply = || -> Result<Value> {
+        Ok(json!({ "access_token": app.issue_token(actor.id, WEB_SESSION)?, "token_type": "Bearer", "account": account_entity(&app, &actor)? }))
+    };
+    reply().map(|r| axum::Json(r).into_response()).unwrap_or_else(failure)
+}
+
+/// Ends this browser's sign-in by deleting its token.
+pub async fn sign_out(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Some(token) = bearer(&headers) {
+        let _ = app.db.lock().unwrap().execute("DELETE FROM tokens WHERE hash = ?1 AND label = ?2", params![sha256_hex(&token), WEB_SESSION]);
+    }
+    axum::Json(json!({})).into_response()
+}
+
+/// Changes the password. Needs the current one, and signs out every other browser.
+pub async fn change_password(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let me = match authenticate(&app, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let (Some(current), Some(new)) = (req["current_password"].as_str(), req["new_password"].as_str()) else {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "Send the current password and a new one");
+    };
+    if let Err(r) = check_password(&app, &headers, &me.username, current).await {
+        return r;
+    }
+    if let Err(e) = set_password(&app, me.id, new) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, format!("Validation failed: {e}"));
+    }
+    let keep = bearer(&headers).map(|t| sha256_hex(&t)).unwrap_or_default();
+    let _ = app.db.lock().unwrap().execute(
+        "DELETE FROM tokens WHERE actor_id = ?1 AND label = ?2 AND hash != ?3",
+        params![me.id, WEB_SESSION, keep],
+    );
+    axum::Json(json!({})).into_response()
+}
+
 /// Every account on this server, for the front page.
 pub async fn directory(State(app): State<Arc<App>>) -> Response {
     let list = || -> Result<Vec<Value>> {
@@ -436,5 +586,79 @@ mod tests {
         };
         assert_eq!(page(None).await, vec![ids[2].clone(), ids[1].clone()]);
         assert_eq!(page(Some(ids[1].clone())).await, vec![ids[0].clone()]);
+    }
+
+    async fn body_of(res: Response) -> (StatusCode, Value) {
+        let status = res.status();
+        (status, serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn password_sign_in_issues_a_session_and_locks_out_after_five_wrong_tries() {
+        let (app, alice) = test_app();
+        assert!(set_password(&app, alice.id, "short").is_err());
+        set_password(&app, alice.id, "correct horse battery").unwrap();
+        let from = |address: &'static str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", address.parse().unwrap());
+            h
+        };
+        let attempt_from = |address: &'static str, username: &'static str, password: &'static str| {
+            let app = app.clone();
+            async move { body_of(sign_in(State(app), from(address), json!({ "username": username, "password": password }).to_string().into()).await).await }
+        };
+        let attempt = |username: &'static str, password: &'static str| attempt_from("spoofed, 203.0.113.5", username, password);
+        // Someone who does not exist gets the same answer as a wrong password.
+        assert_eq!(attempt("nobody", "correct horse battery").await.0, StatusCode::UNAUTHORIZED);
+        let (status, body) = attempt("@Alice", "correct horse battery").await;
+        assert_eq!(status, StatusCode::OK);
+        let token = body["access_token"].as_str().unwrap().to_string();
+        assert_eq!(body["account"]["username"], "alice");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        assert!(authenticate(&app, &headers).is_ok());
+
+        // An old session stops working; signing out deletes the token.
+        app.db.lock().unwrap().execute("UPDATE tokens SET created_at = '2020-01-01T00:00:00Z'", []).unwrap();
+        assert!(authenticate(&app, &headers).is_err());
+        app.db.lock().unwrap().execute("UPDATE tokens SET created_at = ?1", params![now()]).unwrap();
+        sign_out(State(app.clone()), headers.clone()).await;
+        assert!(authenticate(&app, &headers).is_err());
+
+        for _ in 0..5 {
+            assert_eq!(attempt("alice", "wrong password!").await.0, StatusCode::UNAUTHORIZED);
+        }
+        let (status, body) = attempt("alice", "correct horse battery").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        // Someone else's wrong guesses do not lock the owner out from their own address.
+        assert_eq!(attempt_from("198.51.100.9", "alice", "correct horse battery").await.0, StatusCode::OK);
+        // When the lockout runs out, the right password works again.
+        app.sign_in_failures.lock().unwrap().get_mut("alice 203.0.113.5").unwrap().1 = 0;
+        assert_eq!(attempt("alice", "correct horse battery").await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn changing_the_password_needs_the_old_one_and_signs_out_other_browsers() {
+        let (app, alice) = test_app();
+        set_password(&app, alice.id, "first password").unwrap();
+        let session = |label: &'static str| {
+            let token = app.issue_token(alice.id, label).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+            h
+        };
+        let (here, elsewhere, app_token) = (session(WEB_SESSION), session(WEB_SESSION), session("skydesk"));
+        let change = |current: &'static str, new: &'static str| {
+            let (app, headers) = (app.clone(), here.clone());
+            async move { change_password(State(app), headers, json!({ "current_password": current, "new_password": new }).to_string().into()).await.status() }
+        };
+        assert_eq!(change("not it at all", "second password").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(change("first password", "tiny").await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(change("first password", "second password").await, StatusCode::OK);
+        assert!(authenticate(&app, &here).is_ok());
+        assert!(authenticate(&app, &elsewhere).is_err());
+        assert!(authenticate(&app, &app_token).is_ok(), "tokens made for apps are left alone");
+        let stored: String = app.db.lock().unwrap().query_row("SELECT password_hash FROM actors", [], |r| r.get(0)).unwrap();
+        assert!(stored.starts_with("$argon2id$") && password_matches(&stored, "second password"));
     }
 }

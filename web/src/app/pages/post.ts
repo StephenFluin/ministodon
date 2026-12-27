@@ -42,6 +42,7 @@ export class PostPage {
       this.error.set('');
       Promise.all([this.api.status(id), this.api.context(id)])
         .then(([status, context]) => {
+          document.title = `${status.account.display_name}: ${new DOMParser().parseFromString(status.content, 'text/html').body.textContent?.slice(0, 60) ?? ''}`;
           this.status.set(status);
           this.before.set(context.ancestors);
           this.after.set(context.descendants);

@@ -10,16 +10,13 @@ interface Picked {
 
 const LIMIT = 500;
 
-/** Sign in with an access token, then write a post with images or a poll. */
+/** Write a post with images or a poll, as the active account. */
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     @if (api.me(); as me) {
       <h1>{{ replyTo ? 'Add to thread' : 'New post' }}</h1>
-      <p class="muted">
-        Posting as <strong>&#64;{{ me.username }}</strong>.
-        <button type="button" class="link" (click)="api.signOut()">Sign out</button>
-      </p>
+      <p class="muted">Posting as <strong>&#64;{{ me.username }}</strong>. Use the account menu above to post as someone else.</p>
       <form (submit)="$event.preventDefault(); send()">
         <label for="text">Post</label>
         <textarea id="text" rows="6" [value]="text()" (input)="text.set($any($event.target).value)" [attr.aria-describedby]="'count'"></textarea>
@@ -66,20 +63,6 @@ const LIMIT = 500;
         }
         <button type="submit" class="primary" [disabled]="!canSend()">{{ sending() ? 'Posting…' : 'Post' }}</button>
       </form>
-    } @else {
-      <h1>Sign in</h1>
-      <p class="muted">
-        Paste an access token for your account. Create one on the server with
-        <code>ministodon token create &lt;username&gt;</code>. It is kept in this browser only.
-      </p>
-      <form (submit)="$event.preventDefault(); signIn(token.value)">
-        <label for="token">Access token</label>
-        <input id="token" #token type="password" autocomplete="off" />
-        @if (error()) {
-          <p class="error" role="alert">{{ error() }}</p>
-        }
-        <button type="submit" class="primary">Sign in</button>
-      </form>
     }
   `,
 })
@@ -87,6 +70,10 @@ export class ComposePage {
   protected readonly api = inject(Api);
   private readonly router = inject(Router);
   protected readonly replyTo: string | undefined = inject(ActivatedRoute).snapshot.queryParamMap.get('reply') ?? undefined;
+
+  constructor() {
+    if (!this.api.me()) this.router.navigate(['/sign-in']);
+  }
 
   protected readonly text = signal('');
   protected readonly images = signal<Picked[]>([]);
@@ -105,15 +92,6 @@ export class ComposePage {
       (this.text().trim().length > 0 || this.images().length > 0) &&
       (!this.pollOn() || this.filled().length >= 2),
   );
-
-  protected async signIn(token: string): Promise<void> {
-    this.error.set('');
-    try {
-      await this.api.signIn(token);
-    } catch {
-      this.error.set('The server did not accept that token. Check you pasted all of it.');
-    }
-  }
 
   protected pick(event: Event): void {
     const input = event.target as HTMLInputElement;

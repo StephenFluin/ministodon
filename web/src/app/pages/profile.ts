@@ -13,7 +13,7 @@ import { StatusCard } from '../status-card';
         {{ a.display_name }}
         <small class="muted">&#64;{{ a.username }}&#64;{{ host }}</small>
       </h1>
-      <p class="muted">{{ a.statuses_count }} posts · {{ a.followers_count }} followers</p>
+      <p class="muted">{{ a.statuses_count }} {{ a.statuses_count === 1 ? 'post' : 'posts' }} · {{ a.followers_count }} {{ a.followers_count === 1 ? 'follower' : 'followers' }}</p>
       @for (s of posts(); track s.id) {
         <app-status-card [status]="s" />
       } @empty {

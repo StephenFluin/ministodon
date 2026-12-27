@@ -1,16 +1,22 @@
 [package]
 name = "ministodon"
 version = "0.1.0"
+description = "A small ActivityPub server for a handful of accounts that mostly publish"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/StephenFluin/ministodon"
 edition = "2021"
 
 [dependencies]
 anyhow = "1"
+argon2 = "0.5"
 axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rpassword = "7"
+rust-embed = "8"
 rsa = { version = "0.9", features = ["sha2"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = "1"
