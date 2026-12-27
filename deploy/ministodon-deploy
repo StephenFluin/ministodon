@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# For continuous deployment: replaces the running server binary with the one in a release
+# tarball, and puts the old one back if the new one does not come up. Install it root-owned
+# as /usr/local/sbin/ministodon-deploy and let the CI user run only this through sudo:
+#   ci-user ALL=(root) NOPASSWD: /usr/local/sbin/ministodon-deploy *
+# It never runs anything from the tarball as root: the binary is checked and run as the
+# ministodon user. Scripts and units are not touched; update those with install.sh.
+set -euo pipefail
+TARBALL=${1:?usage: ministodon-deploy <release tarball>}
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+set -a; . /etc/ministodon.env; set +a
+LIB=/usr/local/lib/ministodon
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+MEMBER=$(tar -tzf "$TARBALL" | grep -E '^ministodon-[0-9A-Za-z.+-]+-linux-[0-9a-z_]+/ministodon$' | head -1)
+[ -n "$MEMBER" ] || { echo "no ministodon binary in $TARBALL" >&2; exit 1; }
+tar -xzf "$TARBALL" -C "$WORK" --no-same-owner "$MEMBER"
+install -m 0755 -o root -g root "$WORK/$MEMBER" "$LIB/ministodon.new"
+NEW=$(runuser -u ministodon -- "$LIB/ministodon.new" version) || { rm -f "$LIB/ministodon.new"; echo "the new binary does not run" >&2; exit 1; }
+OLD=$("$LIB/ministodon-backup" >/dev/null 2>&1; runuser -u ministodon -- "$LIB/ministodon" version || echo unknown)
+
+healthy() {
+    for _ in $(seq 1 15); do
+        curl -fsS -m 3 -o /dev/null "http://127.0.0.1:$MINISTODON_PORT/health" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+cp -p "$LIB/ministodon" "$LIB/ministodon.previous"
+mv "$LIB/ministodon.new" "$LIB/ministodon"
+systemctl restart ministodon
+if healthy; then
+    echo "Deployed $NEW (was $OLD) for $MINISTODON_DOMAIN."
+    exit 0
+fi
+echo "The new binary failed its health check; putting the previous one back." >&2
+journalctl -u ministodon -n 30 --no-pager >&2 || true
+mv "$LIB/ministodon.previous" "$LIB/ministodon"
+systemctl restart ministodon
+healthy && echo "The previous binary is running again." >&2 || echo "The previous binary is ALSO unhealthy; the site is down." >&2
+exit 1

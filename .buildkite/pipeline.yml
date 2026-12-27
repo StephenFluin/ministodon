@@ -1,0 +1,32 @@
+# Pipeline "ministodon": test and build on every push, deploy the default branch to the test
+# server on joy, and publish a GitHub release when a version tag (v1.2.3) is pushed.
+# Pipeline settings: steps = `buildkite-agent pipeline upload` (the default); build tags on.
+# Builds run on arya (queue `build`); joy (queue `joy`) only installs the finished binary.
+steps:
+  - label: ':hammer: Test and build'
+    key: build
+    agents:
+      queue: build
+    timeout_in_minutes: 30
+    command: .buildkite/build.sh
+    artifact_paths: dist/*.tar.gz
+
+  - label: ':rocket: Deploy to joy'
+    depends_on: build
+    agents:
+      queue: joy
+    if: build.branch == pipeline.default_branch && build.tag == null
+    concurrency: 1
+    concurrency_group: ministodon/deploy
+    timeout_in_minutes: 10
+    command: .buildkite/deploy.sh
+
+  - label: ':github: Publish release'
+    depends_on: build
+    agents:
+      queue: build
+    if: build.tag =~ /^v[0-9]/
+    concurrency: 1
+    concurrency_group: ministodon/release
+    timeout_in_minutes: 10
+    command: .buildkite/release.sh

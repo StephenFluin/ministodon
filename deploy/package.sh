@@ -8,10 +8,15 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' server/Cargo.toml | head -1)
 ARCH=${TARGET%%-*}
 ARCH=${ARCH:-$(uname -m)}
 NAME="ministodon-$VERSION-linux-$ARCH"
-# The web app is compiled into the binary, so it is built first.
-(cd web && npm ci --silent --no-audit --no-fund && npx ng build)
+# The web app is compiled into the binary, so it is built first. SKIP_WEB=1 reuses the one
+# already in web/dist (a second target in the same build).
+[ -n "${SKIP_WEB:-}" ] || (cd web && npm ci --silent --no-audit --no-fund && npx ng build)
 if [ -n "$TARGET" ]; then
-  (cd server && cargo build --release --locked --target "$TARGET")
+  # With cargo-zigbuild installed, Zig is the C compiler and linker, which builds any target
+  # from any machine. Without it the target's own toolchain (e.g. musl-gcc) must be present.
+  BUILD=build
+  if command -v cargo-zigbuild >/dev/null 2>&1; then BUILD=zigbuild; fi
+  (cd server && cargo "$BUILD" --release --locked --target "$TARGET")
   BIN="server/target/$TARGET/release/ministodon"
 else
   (cd server && cargo build --release --locked)
