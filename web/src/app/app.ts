@@ -8,7 +8,7 @@ import { Api } from './api';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <header class="top">
-      <a routerLink="/" class="brand">{{ host }}</a>
+      <a routerLink="/" class="brand"><img src="logo.svg" alt="" width="28" height="28" />{{ host }}</a>
       <nav aria-label="Main">
         @if (api.me(); as me) {
           <label class="switcher">

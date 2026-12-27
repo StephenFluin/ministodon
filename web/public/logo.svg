@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Ministodon">
+  <title>Ministodon</title>
+  <rect width="64" height="64" rx="15" fill="#4338ca"/>
+  <!-- ears -->
+  <ellipse cx="13.5" cy="30" rx="7.5" ry="10" fill="#c7d2fe"/>
+  <ellipse cx="50.5" cy="30" rx="7.5" ry="10" fill="#c7d2fe"/>
+  <!-- head, with a tuft of hair -->
+  <path fill="#fff" d="M32 9c2.2 0 3.6 1.2 4.4 2.6C44.600 13.400 50 20.200 50 28.500 50 38.500 42.500 44 37 44.500V52a5 5 0 0 1-10 0V44.500C21.500 44 14 38.500 14 28.500c0-8.300 5.400-15.100 13.600-16.900C28.400 10.200 29.800 9 32 9z"/>
+  <!-- trunk tip curling up -->
+  <path fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" d="M32 52c0 4 4.500 5.500 7.500 3"/>
+  <!-- tusks -->
+  <path fill="none" stroke="#fde68a" stroke-width="4.500" stroke-linecap="round" d="M22.500 42c-1 6-5.500 9.500-10.500 8.500"/>
+  <path fill="none" stroke="#fde68a" stroke-width="4.500" stroke-linecap="round" d="M41.500 42c1 6 5.500 9.500 10.500 8.500"/>
+  <!-- eyes -->
+  <circle cx="24.500" cy="29" r="2.700" fill="#1e1b4b"/>
+  <circle cx="39.500" cy="29" r="2.700" fill="#1e1b4b"/>
+  <!-- trunk creases -->
+  <path fill="none" stroke="#c7d2fe" stroke-width="1.800" stroke-linecap="round" d="M29 40h6M29 45h6"/>
+</svg>

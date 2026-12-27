@@ -1,3 +1,5 @@
+<img src="web/public/logo.svg" alt="" width="96" align="right">
+
 # Ministodon
 
 A small [ActivityPub](https://www.w3.org/TR/activitypub/) server for a handful of accounts

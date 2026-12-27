@@ -16,7 +16,8 @@ a { color: var(--accent); }
 main, .top { max-width: 40rem; margin: 0 auto; padding: 1rem; }
 .top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
 .top nav { display: flex; align-items: center; gap: 1rem; }
-.brand { font-weight: 700; color: var(--text); text-decoration: none; }
+.brand { font-weight: 700; color: var(--text); text-decoration: none; display: inline-flex; align-items: center; gap: 0.5rem; }
+.brand img { border-radius: 0.4rem; }
 h1 { font-size: 1.5rem; margin: 0.5rem 0; }
 h1 small { font-size: 1rem; font-weight: 400; }
 .muted { color: var(--muted); }
