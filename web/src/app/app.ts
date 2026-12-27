@@ -19,6 +19,9 @@ import { Api } from './api';
               }
               <option value="add">Add another account…</option>
               <option value="manage">Account settings…</option>
+              @if (me.admin) {
+                <option value="admin">Admin…</option>
+              }
             </select>
           </label>
           <a routerLink="/compose" class="button primary">New post</a>
@@ -41,10 +44,10 @@ export class App {
   /** The account menu: pick who you are acting as, or go and add or manage accounts. */
   protected choose(select: HTMLSelectElement): void {
     const value = select.value;
-    if (value === 'add' || value === 'manage') {
+    if (value === 'add' || value === 'manage' || value === 'admin') {
       // The menu should keep showing who is active, not the action just picked.
       select.value = this.api.me()?.id ?? '';
-      this.router.navigate([value === 'add' ? '/sign-in' : '/account']);
+      this.router.navigate([{ add: '/sign-in', manage: '/account', admin: '/admin' }[value]]);
     } else {
       this.api.switchTo(value);
     }

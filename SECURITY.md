@@ -11,6 +11,11 @@ within a couple of weeks.
 
 - **Passwords** are stored as Argon2id hashes. Five wrong tries from one client address lock
   that address out of that account for 15 minutes. The count is kept in memory.
+- **Google sign-in** is off unless configured. It uses the authorization-code flow with a
+  state value bound to the browser by cookie, accepts only emails Google reports as
+  verified, and only signs in to accounts an operator linked to that email beforehand.
+- **Admin actions** need an account flagged as admin and are written to the service log.
+  The admin API never returns private keys, password hashes or existing tokens.
 - **Sign-in tokens** are 256 random bits. Only their SHA-256 hash is stored. Web sign-ins
   lapse after 90 days; tokens made on the command line last until revoked.
 - **The web app** keeps its token in the browser's local storage and sends it as a bearer

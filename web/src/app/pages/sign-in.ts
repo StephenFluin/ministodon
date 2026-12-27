@@ -10,6 +10,11 @@ import { Api, ApiError } from '../api';
     @if (api.me(); as me) {
       <p class="muted">You are signed in as &#64;{{ me.username }}. Signing in here adds a second account you can switch to.</p>
     }
+    @if (google()) {
+      <p><a class="button primary" href="/auth/google">Sign in with Google</a></p>
+      <p class="muted small">Signs you in to every account linked to your Google account.</p>
+      <h2>Or with a password</h2>
+    }
     <form (submit)="$event.preventDefault(); signIn(username.value, password.value)">
       <label for="username">Username</label>
       <input id="username" #username type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required />
@@ -41,6 +46,21 @@ export class SignInPage {
   private readonly router = inject(Router);
   protected readonly busy = signal(false);
   protected readonly error = signal('');
+  protected readonly google = signal(false);
+
+  constructor() {
+    this.api.signInMethods().then((m) => this.google.set(m.google), () => undefined);
+    // Coming back from Google: a one-time code in the fragment, or the reason it failed.
+    const code = new URLSearchParams(location.hash.slice(1)).get('google');
+    const failed = new URLSearchParams(location.search).get('google_error');
+    if (code) {
+      history.replaceState(null, '', '/sign-in');
+      this.attempt(() => this.api.redeemGoogle(code), 'That sign-in has run out. Try again.');
+    } else if (failed) {
+      history.replaceState(null, '', '/sign-in');
+      this.error.set(failed);
+    }
+  }
 
   protected signIn(username: string, password: string): Promise<void> {
     return this.attempt(() => this.api.signIn(username, password), 'Wrong username or password.');

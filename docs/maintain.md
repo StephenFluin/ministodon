@@ -103,6 +103,19 @@ sudo ministodon actor list
 sudo ministodon password set alice
 ```
 
+Everything in this section can also be done on the Admin page by an admin account
+(`sudo ministodon admin grant alice`).
+
+Link or unlink a Google account for sign-in (see install.md for turning Google sign-in on):
+
+```bash
+sudo ministodon email add alice you@gmail.com
+```
+
+```bash
+sudo ministodon email list
+```
+
 People change their own password on the Account page; that signs out their other browsers.
 Web sign-ins last 90 days. Five wrong passwords from one address lock that address out of
 that account for 15 minutes.
@@ -130,6 +143,7 @@ In `/etc/ministodon.env`; restart after changing.
 | `MINISTODON_MEDIA` | `media/` beside the database | Where uploads are kept. |
 | `MINISTODON_PORT` | `11770` | Port on 127.0.0.1. |
 | `MINISTODON_DELIVERY` | on | `off` queues outgoing activities without sending them. |
+| `MINISTODON_GOOGLE_CLIENT_ID`, `MINISTODON_GOOGLE_CLIENT_SECRET` | unset | Both set: offer "Sign in with Google". |
 | `MINISTODON_WEB` | unset | Serve the web app from this folder, not the built-in copy. |
 
 ## Commands

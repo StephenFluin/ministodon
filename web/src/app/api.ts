@@ -17,6 +17,30 @@ export interface Account {
   url: string;
   followers_count: number;
   statuses_count: number;
+  /** Only present for your own signed-in accounts. */
+  admin?: boolean;
+}
+
+export interface AdminAccount {
+  id: string;
+  username: string;
+  name: string;
+  admin: boolean;
+  has_password: boolean;
+  followers: number;
+  posts: number;
+  emails: string[];
+  tokens: { label: string; created_at: string }[];
+  web_sessions: number;
+}
+
+export interface AdminOverview {
+  version: string;
+  domain: string;
+  google: boolean;
+  delivery: boolean;
+  accounts: AdminAccount[];
+  queue: { waiting: number; problems: { inbox: string; attempts: number; gave_up: boolean; result: string }[] };
 }
 
 export interface Media {
@@ -126,6 +150,29 @@ export class Api {
   async signIn(username: string, password: string): Promise<void> {
     const res = await this.call<{ access_token: string; account: Account }>('/api/ministodon/sign_in', this.json({ username, password }), '');
     this.add(res.access_token, res.account);
+  }
+
+  signInMethods(): Promise<{ password: boolean; google: boolean }> {
+    return this.call('/api/ministodon/sign_in_methods', {}, '');
+  }
+
+  /** Finishes a Google sign-in: swaps the one-time code for a session per linked account. */
+  async redeemGoogle(code: string): Promise<void> {
+    const sessions = await this.call<{ access_token: string; account: Account }[]>('/api/ministodon/google/redeem', this.json({ code }), '');
+    // Added last to first, so the first linked account ends up the active one.
+    for (const s of [...sessions].reverse()) this.add(s.access_token, s.account);
+  }
+
+  adminOverview(): Promise<AdminOverview> {
+    return this.call('/api/ministodon/admin/overview');
+  }
+
+  adminFollowers(accountId: string): Promise<{ uri: string; since: string }[]> {
+    return this.call(`/api/ministodon/admin/followers?account=${encodeURIComponent(accountId)}`);
+  }
+
+  adminAction<T = unknown>(action: string, fields: Record<string, unknown> = {}): Promise<T> {
+    return this.call('/api/ministodon/admin/action', this.json({ action, ...fields }));
   }
 
   /** For accounts without a password: an access token made on the server's command line. */

@@ -13,17 +13,17 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub const MAX_UPLOAD: usize = 16 * 1024 * 1024;
-const WEB_SESSION: &str = "web session";
+pub const WEB_SESSION: &str = "web session";
 const SESSION_DAYS: i64 = 90;
 const MAX_FAILURES: u32 = 5;
 const LOCKOUT_SECONDS: i64 = 15 * 60;
 
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
+pub fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, axum::Json(json!({ "error": message.into() }))).into_response()
 }
 
 /// The account an `Authorization: Bearer <token>` header belongs to.
-fn authenticate(app: &App, headers: &HeaderMap) -> Result<LocalActor, Response> {
+pub fn authenticate(app: &App, headers: &HeaderMap) -> Result<LocalActor, Response> {
     let denied = || error(StatusCode::UNAUTHORIZED, "The access token is invalid");
     let token = headers
         .get(header::AUTHORIZATION)
@@ -90,6 +90,14 @@ fn account_entity(app: &App, a: &LocalActor) -> Result<Value> {
         "emojis": [],
         "fields": [],
     }))
+}
+
+/// An account as its own signed-in user sees it: the public fields, plus whether it is an admin.
+pub fn own_account_entity(app: &App, a: &LocalActor) -> Result<Value> {
+    let mut entity = account_entity(app, a)?;
+    let admin: bool = app.db.lock().unwrap().query_row("SELECT admin FROM actors WHERE id = ?1", params![a.id], |r| r.get(0))?;
+    entity["admin"] = json!(admin);
+    Ok(entity)
 }
 
 fn media_entity(app: &App, id: &str, file: &str, mime: &str, description: &str) -> Value {
@@ -179,7 +187,7 @@ pub async fn verify_credentials(State(app): State<Arc<App>>, headers: HeaderMap)
         Ok(a) => a,
         Err(r) => return r,
     };
-    account_entity(&app, &actor).map(|a| axum::Json(a).into_response()).unwrap_or_else(failure)
+    own_account_entity(&app, &actor).map(|a| axum::Json(a).into_response()).unwrap_or_else(failure)
 }
 
 /// What kind of file this is, from its first bytes. The name and declared type are not trusted.
@@ -384,7 +392,7 @@ pub async fn sign_in(State(app): State<Arc<App>>, headers: HeaderMap, body: axum
         Err(r) => return r,
     };
     let reply = || -> Result<Value> {
-        Ok(json!({ "access_token": app.issue_token(actor.id, WEB_SESSION)?, "token_type": "Bearer", "account": account_entity(&app, &actor)? }))
+        Ok(json!({ "access_token": app.issue_token(actor.id, WEB_SESSION)?, "token_type": "Bearer", "account": own_account_entity(&app, &actor)? }))
     };
     reply().map(|r| axum::Json(r).into_response()).unwrap_or_else(failure)
 }

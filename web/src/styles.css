@@ -57,3 +57,10 @@ summary { cursor: pointer; color: var(--accent); }
 .switcher select { width: auto; padding: 0.45rem 0.6rem; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 footer.site { max-width: 40rem; margin: 3rem auto 1.5rem; padding: 0 1rem; color: var(--muted); font-size: 0.85rem; }
+h3 { font-size: 1rem; margin: 1.25rem 0 0.25rem; }
+.tag { font-size: 0.75rem; border: 1px solid var(--line); border-radius: 1rem; padding: 0.05rem 0.5rem; color: var(--muted); }
+.line { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin: 0.25rem 0; overflow-wrap: anywhere; }
+form.inline { display: grid; grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; align-items: end; }
+form.inline label { grid-column: 1 / -1; }
+code.secret { display: block; padding: 0.5rem; overflow-wrap: anywhere; user-select: all; }
+.card header > span { display: flex; gap: 0.4rem; align-items: baseline; flex-wrap: wrap; }

@@ -100,7 +100,48 @@ sudo ministodon follower list alice
 
 shows the follower, and your next post appears in their home timeline.
 
-## 4. Posting from other tools
+## 4. Make yourself an admin
+
+```bash
+sudo ministodon admin grant alice
+```
+
+Admin accounts get an **Admin** entry in the account menu. From there you can create
+accounts, set passwords, link Google accounts, make and revoke access tokens, and see
+followers and failed deliveries, without going back to the command line.
+
+## 5. Sign in with Google (optional)
+
+With this on, the sign-in page has a "Sign in with Google" button. It signs you in to every
+account your Google email is linked to, which is convenient if you run several. Nobody can
+create an account this way: an email that is not linked gets nowhere.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials), pick or
+   create a project, and set up the OAuth consent screen if asked ("External", and only the
+   `openid` and `email` scopes are used).
+2. Create credentials → OAuth client ID → **Web application**. Under "Authorized redirect
+   URIs" add exactly `https://example.social/auth/google/callback`.
+3. Add the client ID and secret to `/etc/ministodon.env`, and keep that file private since
+   it now holds a secret:
+
+   ```
+   MINISTODON_GOOGLE_CLIENT_ID=1234567890-abc.apps.googleusercontent.com
+   MINISTODON_GOOGLE_CLIENT_SECRET=...
+   ```
+
+   ```bash
+   sudo chown root:ministodon /etc/ministodon.env && sudo chmod 640 /etc/ministodon.env && sudo systemctl restart ministodon
+   ```
+
+4. Link Google accounts to local accounts, on the Admin page or with:
+
+   ```bash
+   sudo ministodon email add alice you@gmail.com
+   ```
+
+Password sign-in keeps working beside it.
+
+## 6. Posting from other tools
 
 Tools that speak Mastodon's API with a bearer token can post here. Make a token:
 

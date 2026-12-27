@@ -14,6 +14,7 @@ export const routes: Routes = [
   { path: '', title: 'Ministodon', loadComponent: () => import('./pages/home').then((m) => m.HomePage) },
   { path: 'sign-in', title: 'Sign in', loadComponent: () => import('./pages/sign-in').then((m) => m.SignInPage) },
   { path: 'account', title: 'Account', loadComponent: () => import('./pages/account').then((m) => m.AccountPage) },
+  { path: 'admin', title: 'Admin', loadComponent: () => import('./pages/admin').then((m) => m.AdminPage) },
   { path: 'compose', title: 'New post', loadComponent: () => import('./pages/compose').then((m) => m.ComposePage) },
   { matcher: handle(false), loadComponent: () => import('./pages/profile').then((m) => m.ProfilePage) },
   { matcher: handle(true), loadComponent: () => import('./pages/post').then((m) => m.PostPage) },

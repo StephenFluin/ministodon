@@ -4,6 +4,7 @@
 //! `/users/<name>/statuses/<id>`) so accounts imported from a Mastodon server keep their
 //! addresses and other servers see the same actors.
 
+mod admin;
 mod api;
 mod sig;
 mod text;
@@ -68,6 +69,9 @@ const MIGRATIONS: &[&str] = &[
        post_id TEXT NOT NULL, actor TEXT NOT NULL, choice INTEGER NOT NULL, UNIQUE (post_id, actor, choice));",
     // Password sign-in for the web app.
     "ALTER TABLE actors ADD COLUMN password_hash TEXT;",
+    // Admin accounts, and the Google account emails that may sign in to each account.
+    "ALTER TABLE actors ADD COLUMN admin INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE sign_in_emails (email TEXT NOT NULL, actor_id INTEGER NOT NULL, UNIQUE (email, actor_id));",
 ];
 
 struct App {
@@ -80,6 +84,10 @@ struct App {
     http: reqwest::Client,
     /// Recent failed sign-ins per username: how many, and until when further tries are refused.
     sign_in_failures: Mutex<HashMap<String, (u32, i64)>>,
+    /// Google OAuth client id and secret, when Google sign-in is set up.
+    google: Option<(String, String)>,
+    /// Google sign-ins in flight: a value and the time it stops being accepted.
+    pending: Mutex<HashMap<String, (admin::Pending, i64)>>,
 }
 
 struct LocalActor {
@@ -171,7 +179,9 @@ impl App {
             .redirect(reqwest::redirect::Policy::limited(3))
             .build()?;
         let web_dir = std::env::var("MINISTODON_WEB").ok().filter(|v| !v.is_empty()).map(PathBuf::from);
-        Ok(Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http, sign_in_failures: Mutex::default() }))
+        let setting = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let google = setting("MINISTODON_GOOGLE_CLIENT_ID").zip(setting("MINISTODON_GOOGLE_CLIENT_SECRET"));
+        Ok(Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http, sign_in_failures: Mutex::default(), google, pending: Mutex::default() }))
     }
 
     fn base(&self) -> String {
@@ -750,7 +760,7 @@ fn content_type(file: &str) -> &'static str {
 /// files by name, and for any other address its `index.html`, which then routes in the browser.
 async fn web(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path();
-    if ["/api/", "/users/", "/media/", "/.well-known/", "/nodeinfo/", "/inbox"].iter().any(|p| path.starts_with(p)) {
+    if ["/api/", "/auth/", "/users/", "/media/", "/.well-known/", "/nodeinfo/", "/inbox"].iter().any(|p| path.starts_with(p)) {
         return not_found();
     }
     let wants_json = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("json"));
@@ -1079,6 +1089,13 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/v1/statuses", post(api::create_status))
         .route("/api/v1/statuses/{id}", get(api::get_status))
         .route("/api/v2/media", post(api::upload_media).layer(DefaultBodyLimit::max(api::MAX_UPLOAD + 64 * 1024)))
+        .route("/auth/google", get(admin::google_start))
+        .route("/auth/google/callback", get(admin::google_callback))
+        .route("/api/ministodon/sign_in_methods", get(admin::methods))
+        .route("/api/ministodon/google/redeem", post(admin::google_redeem))
+        .route("/api/ministodon/admin/overview", get(admin::overview))
+        .route("/api/ministodon/admin/followers", get(admin::followers))
+        .route("/api/ministodon/admin/action", post(admin::action))
         .route("/api/ministodon/sign_in", post(api::sign_in))
         .route("/api/ministodon/sign_out", post(api::sign_out))
         .route("/api/ministodon/password", post(api::change_password))
@@ -1110,6 +1127,10 @@ const USAGE: &str = "usage:
   ministodon actor import <username> <private-key.pem> [display name]   keep an existing account's key
   ministodon actor list
   ministodon password set <username>           lets the account sign in on the web
+  ministodon email add <username> <email>      that Google account may sign in to this account
+  ministodon email remove <username> <email>
+  ministodon email list
+  ministodon admin grant <username>            may use the admin page; also: admin revoke
   ministodon token create <username> [label]   access token for apps that speak Mastodon's API; shown once
   ministodon token list
   ministodon token revoke <username> <label>
@@ -1124,7 +1145,8 @@ const USAGE: &str = "usage:
 environment: MINISTODON_DOMAIN (required), MINISTODON_DB (default ministodon.sqlite),
   MINISTODON_MEDIA (default: media/ beside the database), MINISTODON_PORT (default 11770),
   MINISTODON_WEB (serve the web app from this folder, not the copy built into the binary),
-  MINISTODON_DELIVERY=off to queue outgoing activities without sending them";
+  MINISTODON_DELIVERY=off to queue outgoing activities without sending them,
+  MINISTODON_GOOGLE_CLIENT_ID and MINISTODON_GOOGLE_CLIENT_SECRET to offer Google sign-in";
 
 fn need_actor(app: &App, username: &str) -> Result<LocalActor> {
     app.local_actor(username)?.with_context(|| format!("no local account named {username}"))
@@ -1147,6 +1169,9 @@ async fn run(args: Vec<String>) -> Result<()> {
             } else {
                 sig::generate_key()?
             };
+            if !admin::valid_username(username) {
+                bail!("a username is 1 to 30 letters, digits or underscores");
+            }
             let name = if rest.is_empty() { username.to_string() } else { rest.join(" ") };
             app.db.lock().unwrap().execute(
                 "INSERT INTO actors (username, name, private_pem, public_pem, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1202,6 +1227,28 @@ async fn run(args: Vec<String>) -> Result<()> {
             };
             api::set_password(&app, actor.id, &password)?;
             println!("password set for {}; they can now sign in on the web", actor.username);
+        }
+        ["admin", change @ ("grant" | "revoke"), username] => {
+            let actor = need_actor(&app, username)?;
+            admin::set_admin(&app, actor.id, *change == "grant", false)?;
+            println!("{} is {} an admin", actor.username, if *change == "grant" { "now" } else { "no longer" });
+        }
+        ["email", "add", username, email] => {
+            let actor = need_actor(&app, username)?;
+            admin::link_email(&app, actor.id, email)?;
+            println!("signing in with Google as {} now signs in to {}", email.to_lowercase(), actor.username);
+        }
+        ["email", "remove", username, email] => {
+            let actor = need_actor(&app, username)?;
+            println!("{} link(s) removed", admin::unlink_email(&app, actor.id, email)?);
+        }
+        ["email", "list"] => {
+            let db = app.db.lock().unwrap();
+            let mut q = db.prepare("SELECT a.username, e.email FROM sign_in_emails e JOIN actors a ON a.id = e.actor_id ORDER BY a.username, e.email")?;
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (username, email) = row?;
+                println!("{username}\t{email}");
+            }
         }
         ["backup", file] => {
             // A consistent copy of the whole database, safe to take while the server runs.
@@ -1272,7 +1319,7 @@ pub(crate) mod tests {
         migrate(&db).unwrap();
         let media_dir = std::env::temp_dir().join(format!("ministodon-test-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&media_dir).unwrap();
-        let app = Arc::new(App { domain: "mini.test".into(), web_dir: Some(media_dir.join("web")), media_dir, db: Mutex::new(db), http: reqwest::Client::new(), sign_in_failures: Mutex::default() });
+        let app = Arc::new(App { domain: "mini.test".into(), web_dir: Some(media_dir.join("web")), media_dir, db: Mutex::new(db), http: reqwest::Client::new(), sign_in_failures: Mutex::default(), google: None, pending: Mutex::default() });
         let key = sig::generate_key().unwrap();
         app.db
             .lock()

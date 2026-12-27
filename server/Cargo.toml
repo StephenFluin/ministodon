@@ -1,6 +1,6 @@
 [package]
 name = "ministodon"
-version = "0.1.0"
+version = "0.2.0"
 description = "A small ActivityPub server for a handful of accounts that mostly publish"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/StephenFluin/ministodon"

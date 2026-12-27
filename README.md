@@ -39,7 +39,8 @@ Mastodon apps) or [Mastodon](https://joinmastodon.org/) itself.
   an MP4, with descriptions, 16 MB each. Threads. Polls, with votes tallied and pushed to
   followers. Like, boost and reply counts.
 - **Web app.** Profile, post and thread pages, and a compose page. Sign in with a username
-  and password. One browser can be signed in to several accounts and switch between them.
+  and password, or with Google. One browser can be signed in to several accounts and switch
+  between them. An admin page covers accounts, sign-in, tokens, followers and deliveries.
   Pages carry title and link-preview tags without server-side rendering.
 - **API.** The part of Mastodon's API a posting tool needs: `verify_credentials`, media
   upload, create and read statuses (with `in_reply_to_id`, `media_ids`, `poll`), account
@@ -101,6 +102,11 @@ The web app is compiled into the binary, so build it first. To work on the web a
 live reload, run the server on port 11770 and `npx ng serve` in `web/` with a proxy to it,
 or set `MINISTODON_WEB=web/dist/web/browser` and rebuild the app as you go.
 
+CI is a [Buildkite](https://buildkite.com) pipeline in `.buildkite/`: every push is tested
+and built, the main branch is deployed to a test server, and a tag like `v1.2.3` publishes a
+GitHub release with static binaries for x86-64 and ARM64 (cross-compiled with
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild)).
+
 `deploy/package.sh` builds a release tarball. `deploy/deploy.sh <ssh host>` builds and
 installs it on a server of yours.
 
@@ -108,7 +114,7 @@ installs it on a server of yours.
 
 - `server/`: Rust, [axum](https://github.com/tokio-rs/axum), SQLite through rusqlite.
   `main.rs` holds storage, federation and the command line; `api.rs` the Mastodon-shaped
-  API and sign-in; `sig.rs` HTTP signatures; `text.rs` turning post text into HTML.
+  API and password sign-in; `admin.rs` Google sign-in and the admin API; `sig.rs` HTTP signatures; `text.rs` turning post text into HTML.
 - `web/`: Angular, client-rendered, no SSR. About 70 KB over the wire.
 - `deploy/`: the installer, systemd units, backup and update scripts, proxy examples.
 
