@@ -534,16 +534,19 @@ pub async fn react(app: &App, me: &LocalActor, post_uri: &str, kind: &str, on: b
 }
 
 /// Publishes a public reply to a post from another server. Returns the reply's page.
-pub async fn reply(app: &App, me: &LocalActor, post_uri: &str, body: &str) -> Result<String> {
-    if body.trim().is_empty() {
-        bail!("a reply needs text");
+pub async fn reply(app: &App, me: &LocalActor, post_uri: &str, body: &str, media_ids: Vec<String>) -> Result<String> {
+    if body.trim().is_empty() && media_ids.is_empty() {
+        bail!("a reply needs text or an image");
+    }
+    if body.chars().count() > 5000 {
+        bail!("a reply can have up to 5000 characters");
     }
     let author = author_of(app, post_uri)?;
     inbox_of(app, &author).await?;
     let them = person(app, &author);
     let handle = them["acct"].as_str().filter(|a| a.contains('@')).context("that account's handle is not known yet; try again in a moment")?.to_string();
     let url = them["url"].as_str().unwrap_or(&author).to_string();
-    let new = crate::NewPost { text: body.trim().to_string(), reply_to_remote: Some((post_uri.to_string(), author, handle, url)), ..Default::default() };
+    let new = crate::NewPost { text: body.trim().to_string(), reply_to_remote: Some((post_uri.to_string(), author, handle, url)), media_ids, ..Default::default() };
     let (post, _) = app.publish(me, new).await?;
     Ok(format!("/@{}/{}", post.username, post.id))
 }
@@ -578,7 +581,11 @@ pub async fn reply_to(State(app): State<Arc<App>>, headers: HeaderMap, body: axu
         Ok(a) => a,
         Err(r) => return r,
     };
-    match reply(&app, &me, &body_text(&body, "uri"), &body_text(&body, "text")).await {
+    let media_ids = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v["media_ids"].as_array().map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_string)).collect()))
+        .unwrap_or_default();
+    match reply(&app, &me, &body_text(&body, "uri"), &body_text(&body, "text"), media_ids).await {
         Ok(path) => axum::Json(json!({ "path": path })).into_response(),
         Err(e) => api::error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")),
     }
@@ -1085,7 +1092,7 @@ mod tests {
         assert_eq!(boosts, ["https://fan.example/inbox", "https://far.example/inbox"]);
         assert_eq!(out[2].1["to"], json!([PUBLIC]));
 
-        let path = reply(&app, &alice, post, "Well said").await.unwrap();
+        let path = reply(&app, &alice, post, "Well said", vec![]).await.unwrap();
         let written = app.post(path.rsplit('/').next().unwrap()).unwrap().unwrap();
         assert_eq!(written.in_reply_to.as_deref(), Some(post));
         assert!(written.content.contains("star") && written.content.contains("Well said"), "{}", written.content);
@@ -1094,6 +1101,16 @@ mod tests {
         assert_eq!(create[0].1["object"]["inReplyTo"], post);
         assert_eq!(create[0].1["object"]["tag"][0]["href"], STAR);
         assert!(react(&app, &alice, "https://far.example/p/unknown", "like", true).await.is_err());
+
+        // A reply can be just a picture.
+        assert!(reply(&app, &alice, post, " ", vec![]).await.is_err());
+        app.db.lock().unwrap().execute("INSERT INTO media (id, actor_id, file, mime, description, created_at) VALUES ('m1', ?1, 'm1.png', 'image/png', 'A chart', '')", params![alice.id]).unwrap();
+        let path = reply(&app, &alice, post, "", vec!["m1".into()]).await.unwrap();
+        let id = path.rsplit('/').next().unwrap().to_string();
+        let with_picture = sent(&app).into_iter().find(|(_, b)| b["type"] == "Create" && b["object"]["id"].as_str().is_some_and(|u| u.ends_with(&id))).unwrap().1;
+        assert_eq!(with_picture["object"]["attachment"][0]["name"], "A chart");
+        assert_eq!(with_picture["object"]["inReplyTo"], post);
+        assert!(reply(&app, &alice, post, "again", vec!["m1".into()]).await.is_err(), "an upload goes on one post");
     }
 
     #[tokio::test]

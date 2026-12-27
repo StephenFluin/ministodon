@@ -323,7 +323,7 @@ export class Api {
     return this.call('/api/ministodon/react', this.json({ uri, kind, on }));
   }
   /** Replies in public to a post from another server. Answers the reply's page here. */
-  reply(uri: string, text: string): Promise<{ path: string }> {
-    return this.call('/api/ministodon/reply', this.json({ uri, text }));
+  reply(uri: string, text: string, mediaIds: string[] = []): Promise<{ path: string }> {
+    return this.call('/api/ministodon/reply', this.json({ uri, text, media_ids: mediaIds }));
   }
 }

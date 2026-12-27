@@ -64,8 +64,20 @@ import { HandleComplete } from './handle-complete';
         @if (replying()) {
           <form (submit)="$event.preventDefault(); send(box)">
             <label [for]="'reply-' + post().id">Reply to {{ post().account.name }}</label>
-            <textarea [id]="'reply-' + post().id" #box rows="3" maxlength="5000" appHandles required></textarea>
-            <button type="submit" class="primary" [disabled]="busy()">Reply</button>
+            <textarea [id]="'reply-' + post().id" #box rows="3" maxlength="5000" appHandles></textarea>
+            <label [for]="'reply-images-' + post().id">Images (up to 4)</label>
+            <input [id]="'reply-images-' + post().id" type="file" accept="image/jpeg,image/png,image/gif,image/webp,image/avif,video/mp4" multiple (change)="pick($event)" />
+            @for (p of images(); track p.preview; let i = $index) {
+              <div class="picked">
+                <img [src]="p.preview" alt="" />
+                <span>
+                  <label [for]="'reply-alt-' + post().id + '-' + i">Description for people who can't see image {{ i + 1 }}</label>
+                  <input [id]="'reply-alt-' + post().id + '-' + i" type="text" [value]="p.alt" (input)="setAlt(i, $any($event.target).value)" />
+                </span>
+                <button type="button" (click)="remove(i)" [attr.aria-label]="'Remove image ' + (i + 1)">Remove</button>
+              </div>
+            }
+            <button type="submit" class="primary" [disabled]="busy()">{{ busy() ? 'Sending…' : 'Reply' }}</button>
           </form>
         }
       }
@@ -82,6 +94,22 @@ export class RemotePostCard {
   protected readonly replied = signal('');
   protected readonly busy = signal(false);
   protected readonly error = signal('');
+  protected readonly images = signal<{ file: File; preview: string; alt: string }[]>([]);
+
+  protected pick(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const room = 4 - this.images().length;
+    const added = [...(input.files ?? [])].slice(0, room).map((file) => ({ file, preview: URL.createObjectURL(file), alt: '' }));
+    this.images.update((have) => [...have, ...added]);
+    input.value = '';
+  }
+  protected setAlt(i: number, alt: string): void {
+    this.images.update((list) => list.map((p, n) => (n === i ? { ...p, alt } : p)));
+  }
+  protected remove(i: number): void {
+    URL.revokeObjectURL(this.images()[i].preview);
+    this.images.update((list) => list.filter((_, n) => n !== i));
+  }
 
   constructor() {
     effect(() => {
@@ -106,11 +134,15 @@ export class RemotePostCard {
   }
 
   protected async send(box: HTMLTextAreaElement): Promise<void> {
-    if (!box.value.trim()) return;
+    if (!box.value.trim() && !this.images().length) return;
     this.busy.set(true);
     this.error.set('');
     try {
-      const { path } = await this.api.reply(this.post().uri, box.value);
+      const mediaIds: string[] = [];
+      for (const p of this.images()) mediaIds.push((await this.api.upload(p.file, p.alt)).id);
+      const { path } = await this.api.reply(this.post().uri, box.value, mediaIds);
+      for (const p of this.images()) URL.revokeObjectURL(p.preview);
+      this.images.set([]);
       this.replied.set(path);
       this.replying.set(false);
     } catch (e) {
