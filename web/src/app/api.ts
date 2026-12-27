@@ -56,6 +56,17 @@ export interface FailingServer {
   /** The raw error. */
   detail: string;
   followers: number;
+  /** Since when nothing sent there has been answered, if it is failing now. */
+  failing_since: string | null;
+  /** True once it has failed for a week: new posts are no longer sent there. */
+  paused: boolean;
+}
+
+/** A follower on a server that has been silent for 30 days. */
+export interface DeadFollower {
+  account: Person;
+  server: string;
+  since: string;
 }
 
 export interface AdminOverview {
@@ -344,5 +355,13 @@ export class Api {
   /** Replies in public to a post from another server. Answers the reply's page here. */
   reply(uri: string, text: string, mediaIds: string[] = []): Promise<{ path: string }> {
     return this.call('/api/ministodon/reply', this.json({ uri, text, media_ids: mediaIds }));
+  }
+
+  /** The active account's followers on servers that have been silent for 30 days. */
+  deadFollowers(): Promise<DeadFollower[]> {
+    return this.call('/api/ministodon/dead_followers');
+  }
+  removeDeadFollowers(): Promise<{ removed: number }> {
+    return this.call('/api/ministodon/dead_followers', { method: 'POST' });
   }
 }

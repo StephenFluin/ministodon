@@ -183,3 +183,16 @@ line; restarting the service also clears the count.
 
 **It will not start after an update.** `journalctl -u ministodon -n 50` says why. Reinstall
 the previous release; see Updating.
+
+## Servers that stop answering
+
+A delivery that fails is tried again 18 times over a little more than four days, waiting
+twice as long each time up to 12 hours. Ministodon also remembers, per server, since when
+nothing sent there has been answered:
+
+- **After 7 days** it stops sending new posts to followers on that server. Anything arriving
+  from the server, or a delivery it takes, switches sending back on.
+- **After 30 days** each account sees its followers on that server under Account settings
+  and can remove them. Nothing is removed automatically.
+
+The admin page lists failing servers with the reason, and can forget one outright.

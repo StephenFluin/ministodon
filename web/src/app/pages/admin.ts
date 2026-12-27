@@ -127,7 +127,15 @@ import { AdminAccount, AdminOverview, Api, ApiError, FailingServer } from '../ap
             </span>
             <button type="button" [disabled]="busy()" (click)="forget(q)">Forget this server</button>
           </header>
-          <p>{{ q.reason }}</p>
+          <p>
+            {{ q.reason }}
+            @if (q.failing_since) {
+              No answer since {{ q.failing_since | date: 'MMM d, h:mm a' }}.
+            }
+            @if (q.paused) {
+              <strong>New posts are not sent there until it is heard from again.</strong>
+            }
+          </p>
           <p class="small">
             @if (q.waiting) {
               {{ q.what }} waiting@if (q.since) { since {{ q.since | date: 'MMM d, h:mm a' }}}.

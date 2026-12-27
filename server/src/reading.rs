@@ -512,10 +512,7 @@ pub async fn react(app: &App, me: &LocalActor, post_uri: &str, kind: &str, on: b
     };
     let mut inboxes = vec![inbox_of(app, &author).await?];
     if kind == "boost" {
-        let db = app.db.lock().unwrap();
-        let mut q = db.prepare("SELECT DISTINCT inbox FROM followers WHERE actor_id = ?1")?;
-        let followers: Vec<String> = q.query_map(params![me.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        inboxes.extend(followers);
+        inboxes.extend(app.follower_inboxes(me.id)?);
     }
     inboxes.sort();
     inboxes.dedup();
@@ -758,6 +755,55 @@ pub async fn lookup(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Q
     match found.await {
         Ok(v) => axum::Json(v).into_response(),
         Err(e) => refused(e),
+    }
+}
+
+/// Followers of an account whose server has not answered or sent anything for 30 days:
+/// `(follower, server, when it stopped answering)`.
+fn dead(app: &App, actor_id: i64) -> Result<Vec<(String, String, i64)>> {
+    let db = app.db.lock().unwrap();
+    let mut q = db.prepare("SELECT host, failing_since FROM servers WHERE failing_since <= ?1")?;
+    let gone: HashMap<String, i64> = q.query_map(params![unix() - crate::DEAD_AFTER], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut q = db.prepare("SELECT uri, inbox FROM followers WHERE actor_id = ?1 ORDER BY uri")?;
+    let all: Vec<(String, String)> = q.query_map(params![actor_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(all
+        .into_iter()
+        .filter_map(|(uri, inbox)| {
+            let host = crate::host_of(&inbox)?;
+            let since = *gone.get(&host)?;
+            Some((uri, host, since))
+        })
+        .collect())
+}
+
+/// The signed-in account's followers on servers that have been silent for 30 days.
+pub async fn dead_followers(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let me = signed_in!(app, headers);
+    match dead(&app, me.id) {
+        Ok(list) => {
+            let items: Vec<Value> = list.into_iter().map(|(uri, host, since)| json!({ "account": person(&app, &uri), "server": host, "since": crate::iso(since) })).collect();
+            axum::Json(items).into_response()
+        }
+        Err(e) => failure(e),
+    }
+}
+
+/// Removes them. Only followers that are on that list right now are removed.
+pub async fn remove_dead_followers(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let me = signed_in!(app, headers);
+    let removed = dead(&app, me.id).and_then(|list| {
+        let db = app.db.lock().unwrap();
+        for (uri, _, _) in &list {
+            db.execute("DELETE FROM followers WHERE actor_id = ?1 AND uri = ?2", params![me.id, uri])?;
+        }
+        Ok(list.len())
+    });
+    match removed {
+        Ok(n) => axum::Json(json!({ "removed": n })).into_response(),
+        Err(e) => failure(e),
     }
 }
 
@@ -1111,6 +1157,46 @@ mod tests {
         assert_eq!(with_picture["object"]["attachment"][0]["name"], "A chart");
         assert_eq!(with_picture["object"]["inReplyTo"], post);
         assert!(reply(&app, &alice, post, "again", vec!["m1".into()]).await.is_err(), "an upload goes on one post");
+    }
+
+    #[tokio::test]
+    async fn silent_servers_are_paused_after_a_week_and_their_followers_offered_after_a_month() {
+        let (app, alice) = test_app();
+        let follower = |app: &App, host: &str| {
+            app.db.lock().unwrap().execute(
+                "INSERT INTO followers (actor_id, uri, inbox, created_at) VALUES (?1, ?2, ?3, '')",
+                params![alice.id, format!("https://{host}/users/f"), format!("https://{host}/inbox")],
+            ).unwrap();
+        };
+        let failing_for = |app: &App, host: &str, days: i64| {
+            app.server_failed(&format!("https://{host}/inbox"));
+            app.db.lock().unwrap().execute("UPDATE servers SET failing_since = ?2 WHERE host = ?1", params![host, unix() - days * 86_400]).unwrap();
+        };
+        for host in ["well.example", "hiccup.example", "quiet.example", "gone.example"] {
+            follower(&app, host);
+        }
+        failing_for(&app, "hiccup.example", 2);
+        failing_for(&app, "quiet.example", 8);
+        failing_for(&app, "gone.example", 31);
+        // A later failure does not restart the clock.
+        app.server_failed("https://gone.example/inbox");
+
+        let mut sent_to = app.follower_inboxes(alice.id).unwrap();
+        sent_to.sort();
+        assert_eq!(sent_to, ["https://hiccup.example/inbox", "https://well.example/inbox"]);
+        let offered = dead(&app, alice.id).unwrap();
+        assert_eq!(offered.iter().map(|d| d.1.as_str()).collect::<Vec<_>>(), ["gone.example"]);
+
+        // Hearing from a server, or a delivery it takes, brings it back.
+        app.server_alive("https://quiet.example/users/f", true);
+        app.server_alive("https://gone.example/inbox", false);
+        assert_eq!(app.follower_inboxes(alice.id).unwrap().len(), 4);
+        assert!(dead(&app, alice.id).unwrap().is_empty());
+
+        // In all, a delivery is tried for a little over four days.
+        let total: i64 = (0..crate::MAX_ATTEMPTS - 1).map(crate::retry_delay).sum();
+        assert!((4 * 86_400..5 * 86_400).contains(&total), "{total}");
+        assert_eq!(crate::retry_delay(0), 60);
     }
 
     #[tokio::test]

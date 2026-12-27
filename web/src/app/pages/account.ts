@@ -1,10 +1,11 @@
 import { ChangeDetectionStrategy, Component, computed, effect, inject, signal } from '@angular/core';
 import { Router, RouterLink } from '@angular/router';
-import { Api, ApiError } from '../api';
+import { DatePipe } from '@angular/common';
+import { Api, ApiError, DeadFollower } from '../api';
 
 /** The signed-in accounts on this browser, password change and sign-out for the active one. */
 @Component({
-  imports: [RouterLink],
+  imports: [RouterLink, DatePipe],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     @if (api.me(); as me) {
@@ -36,6 +37,22 @@ import { Api, ApiError } from '../api';
         }
       }
 
+      @if (dead().length) {
+        <h2>Followers on servers that stopped answering</h2>
+        @for (d of dead(); track d.account.uri) {
+          <p class="line small">
+            <span><strong>{{ d.account.name }}</strong> <span class="muted">&#64;{{ d.account.acct }}</span></span>
+            <span class="muted">{{ d.server }} · silent since {{ d.since | date: 'MMM d, y' }}</span>
+          </p>
+        }
+        @if (deadNote()) {
+          <p class="error" role="alert">{{ deadNote() }}</p>
+        }
+        <button type="button" (click)="removeDead()" [disabled]="busy()">Remove {{ dead().length === 1 ? 'this follower' : 'these ' + dead().length + ' followers' }}</button>
+      } @else if (removed()) {
+        <p role="status">Removed {{ removed() }} {{ removed() === 1 ? 'follower' : 'followers' }}.</p>
+      }
+
       <h2>Change password for &#64;{{ me.username }}</h2>
       <form (submit)="$event.preventDefault(); change(current, next)">
         <label for="current">Current password</label>
@@ -64,6 +81,9 @@ export class AccountPage {
   protected readonly done = signal(false);
 
   protected readonly mail = signal<{ email: string; available: boolean } | null>(null);
+  protected readonly dead = signal<DeadFollower[]>([]);
+  protected readonly deadNote = signal('');
+  protected readonly removed = signal(0);
   protected readonly mailNote = signal('');
   protected readonly mailFailed = signal(false);
   private readonly who = computed(() => this.api.me()?.id ?? '');
@@ -74,8 +94,26 @@ export class AccountPage {
     effect(() => {
       this.mail.set(null);
       this.mailNote.set('');
-      if (this.who()) this.api.notifications().then((m) => this.mail.set(m), () => undefined);
+      this.dead.set([]);
+      this.removed.set(0);
+      if (!this.who()) return;
+      this.api.notifications().then((m) => this.mail.set(m), () => undefined);
+      this.api.deadFollowers().then((d) => this.dead.set(d), () => undefined);
     });
+  }
+
+  protected async removeDead(): Promise<void> {
+    this.busy.set(true);
+    this.deadNote.set('');
+    try {
+      const { removed } = await this.api.removeDeadFollowers();
+      this.dead.set([]);
+      this.removed.set(removed);
+    } catch (e) {
+      this.deadNote.set((e as Error).message);
+    } finally {
+      this.busy.set(false);
+    }
   }
 
   protected async saveMail(email: string): Promise<void> {

@@ -22,7 +22,7 @@ use axum::Router;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,7 +30,22 @@ use std::time::Duration;
 const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 const AP_JSON: &str = "application/activity+json";
 const AP_CONTEXT: &str = "https://www.w3.org/ns/activitystreams";
-pub(crate) const MAX_ATTEMPTS: i64 = 10;
+/// A delivery is tried this many times, waiting twice as long each time up to 12 hours:
+/// a little over 4 days in all.
+pub(crate) const MAX_ATTEMPTS: i64 = 18;
+/// A server that has not answered for this long gets no new posts until it is heard from.
+pub(crate) const PAUSE_AFTER: i64 = 7 * 86_400;
+/// After this long without an answer, its followers are offered for removal.
+pub(crate) const DEAD_AFTER: i64 = 30 * 86_400;
+
+/// Seconds to wait before the next try, after `attempts` earlier ones.
+fn retry_delay(attempts: i64) -> i64 {
+    60 * (1i64 << attempts.clamp(0, 10)).min(720)
+}
+
+fn host_of(url: &str) -> Option<String> {
+    reqwest::Url::parse(url).ok()?.host_str().map(str::to_lowercase)
+}
 
 /// Schema changes, applied in order. Append only: `PRAGMA user_version` records how many ran.
 const MIGRATIONS: &[&str] = &[
@@ -113,6 +128,9 @@ const MIGRATIONS: &[&str] = &[
        activity_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (actor_id, post_uri, kind));",
     // When a delivery was queued, so the admin page can say how long it has been waiting.
     "ALTER TABLE deliveries ADD COLUMN created_at INTEGER;",
+    // Whether each other server answers: since when deliveries to it fail without a break,
+    // and when it last took a delivery or sent us anything.
+    "CREATE TABLE servers (host TEXT PRIMARY KEY, failing_since INTEGER, last_ok INTEGER, last_heard INTEGER);",
 ];
 
 struct App {
@@ -492,6 +510,35 @@ impl App {
         }))
     }
 
+    /// Notes that a server answered a delivery, or sent us something: it is alive.
+    fn server_alive(&self, url: &str, heard: bool) {
+        let Some(host) = host_of(url) else { return };
+        let column = if heard { "last_heard" } else { "last_ok" };
+        let _ = self.db.lock().unwrap().execute(
+            &format!("INSERT INTO servers (host, {column}) VALUES (?1, ?2) ON CONFLICT (host) DO UPDATE SET {column} = ?2, failing_since = NULL"),
+            params![host, unix()],
+        );
+    }
+
+    /// Notes that a server did not answer. The first failure in a row starts the clock.
+    fn server_failed(&self, url: &str) {
+        let Some(host) = host_of(url) else { return };
+        let _ = self.db.lock().unwrap().execute(
+            "INSERT INTO servers (host, failing_since) VALUES (?1, ?2) ON CONFLICT (host) DO UPDATE SET failing_since = coalesce(failing_since, ?2)",
+            params![host, unix()],
+        );
+    }
+
+    /// Follower inboxes of an account, without those on servers that stopped answering.
+    fn follower_inboxes(&self, actor_id: i64) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare("SELECT DISTINCT inbox FROM followers WHERE actor_id = ?1")?;
+        let all: Vec<String> = q.query_map(params![actor_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut q = db.prepare("SELECT host FROM servers WHERE failing_since <= ?1")?;
+        let paused: HashSet<String> = q.query_map(params![unix() - PAUSE_AFTER], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(all.into_iter().filter(|inbox| !host_of(inbox).is_some_and(|h| paused.contains(&h))).collect())
+    }
+
     fn enqueue(&self, actor_id: i64, inbox: &str, body: &Value) -> Result<()> {
         self.db.lock().unwrap().execute(
             "INSERT INTO deliveries (actor_id, inbox, body, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -503,10 +550,9 @@ impl App {
     /// Queues an activity about a post for every follower's server and everyone it mentions,
     /// once per distinct inbox. Returns how many servers that is.
     fn fan_out(&self, p: &Post, activity: &Value) -> Result<usize> {
+        let mut all = self.follower_inboxes(p.actor_id)?;
         let mut inboxes: Vec<String> = {
             let db = self.db.lock().unwrap();
-            let mut q = db.prepare("SELECT DISTINCT inbox FROM followers WHERE actor_id = ?1")?;
-            let mut all: Vec<String> = q.query_map(params![p.actor_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             for mention in &p.mentions {
                 let inbox: Option<String> =
                     db.query_row("SELECT inbox FROM remote_actors WHERE uri = ?1", params![mention], |r| r.get(0)).optional()?;
@@ -1047,6 +1093,7 @@ async fn inbox(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap, body: 
 fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value) -> Result<()> {
     let object = &activity["object"];
     let object_id = object.as_str().or(object["id"].as_str()).unwrap_or("");
+    app.server_alive(&remote.uri, true);
     // The feed and direct messages. A post this side cannot use must not stop the rest.
     if let Err(e) = reading::on_activity(app, &remote.uri, kind, activity) {
         eprintln!("could not read a {kind} from {}: {e:#}", remote.uri);
@@ -1217,7 +1264,13 @@ async fn delivery_worker(app: Arc<App>) {
             // 4xx other than rate limiting means the receiver will never take it.
             let hopeless = result.starts_with('4') && !result.starts_with("429");
             let done = ok || hopeless || attempts + 1 >= MAX_ATTEMPTS;
-            let next = unix() + 60 * (1 << attempts.min(9));
+            let next = unix() + retry_delay(attempts);
+            // Any answer below 500 shows the server is there, even one that refuses us.
+            if ok || result.starts_with(['1', '2', '3', '4']) && result.as_bytes().get(3) == Some(&b' ') {
+                app.server_alive(&inbox, false);
+            } else {
+                app.server_failed(&inbox);
+            }
             if !ok {
                 eprintln!("delivery {id} to {inbox} failed (attempt {}): {result}", attempts + 1);
             }
@@ -1295,6 +1348,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/handles", get(reading::handles))
         .route("/api/ministodon/lookup", get(reading::lookup))
         .route("/api/ministodon/react", post(reading::react_to))
+        .route("/api/ministodon/dead_followers", get(reading::dead_followers).post(reading::remove_dead_followers))
         .route("/api/ministodon/reply", post(reading::reply_to))
         .route("/api/ministodon/notifications", get(notify::settings).post(notify::save_settings))
         .route("/proxy/media", get(reading::proxy_media))

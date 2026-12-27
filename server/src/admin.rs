@@ -358,6 +358,8 @@ fn plain_reason(result: &str) -> &'static str {
         "This server rejected what we sent."
     } else if r.starts_with('5') {
         "This server reports an error on its side."
+    } else if r == "no answer" {
+        "This server has not answered for a long time."
     } else if r.is_empty() {
         "Not tried yet."
     } else {
@@ -437,8 +439,17 @@ fn delivery_problems(db: &rusqlite::Connection) -> Result<Vec<Value>> {
         }
         s.result = result;
     }
+    // Servers that have been failing for a while may have nothing queued any more.
+    let mut q = db.prepare("SELECT host, failing_since FROM servers WHERE failing_since IS NOT NULL ORDER BY failing_since")?;
+    let failing: Vec<(String, i64)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (host, since) in &failing {
+        if unix() - since >= crate::PAUSE_AFTER && !servers.iter().any(|(h, _)| h == host) {
+            servers.push((host.clone(), Server { waiting: 0, gave_up: 0, attempts: 0, since: 0, next_try: 0, result: "no answer".into(), kinds: Vec::new() }));
+        }
+    }
     let mut out = Vec::new();
     for (host, s) in servers {
+        let failing_since = failing.iter().find(|(h, _)| *h == host).map(|(_, since)| *since);
         let followers: i64 = db.query_row(
             "SELECT count(*) FROM followers WHERE inbox LIKE ?1 ESCAPE '\\'",
             params![format!("https://{}/%", host.replace('\\', "").replace('%', "\\%").replace('_', "\\_"))],
@@ -450,6 +461,8 @@ fn delivery_problems(db: &rusqlite::Connection) -> Result<Vec<Value>> {
             "since": if s.since > 0 { json!(crate::iso(s.since)) } else { Value::Null },
             "next_try": if s.waiting > 0 && s.next_try > 0 { json!(crate::iso(s.next_try)) } else { Value::Null },
             "what": kinds.join(", "), "reason": plain_reason(&s.result), "detail": s.result, "followers": followers,
+            "failing_since": failing_since.map(crate::iso),
+            "paused": failing_since.is_some_and(|since| unix() - since >= crate::PAUSE_AFTER),
         }));
     }
     Ok(out)
@@ -465,6 +478,7 @@ fn forget_server(app: &App, host: &str) -> Result<Value> {
     let db = app.db.lock().unwrap();
     let dropped = db.execute("UPDATE deliveries SET done = 1, last_result = 'stopped by an admin' WHERE done = 0 AND inbox LIKE ?1", params![like])?;
     let followers = db.execute("DELETE FROM followers WHERE inbox LIKE ?1", params![like])?;
+    db.execute("DELETE FROM servers WHERE host = ?1", params![host])?;
     Ok(json!({ "dropped": dropped, "followers": followers }))
 }
 
