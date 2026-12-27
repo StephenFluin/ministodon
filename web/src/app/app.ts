@@ -1,29 +1,41 @@
-import { ChangeDetectionStrategy, Component, inject } from '@angular/core';
-import { Router, RouterLink, RouterOutlet } from '@angular/router';
+import { ChangeDetectionStrategy, Component, ElementRef, inject, signal, viewChild } from '@angular/core';
+import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { Api } from './api';
 
 @Component({
   selector: 'app-root',
-  imports: [RouterOutlet, RouterLink],
+  imports: [RouterOutlet, RouterLink, RouterLinkActive],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: { '(document:click)': 'outside($event)', '(document:keydown.escape)': 'close(true)' },
   template: `
     <header class="top">
       <a routerLink="/" class="brand"><img src="logo.svg" alt="" width="28" height="28" />{{ host }}</a>
       <nav aria-label="Main">
         @if (api.me(); as me) {
-          <label class="switcher">
-            <span class="visually-hidden">Active account</span>
-            <select (change)="choose($any($event.target))">
-              @for (a of api.accounts(); track a.id) {
-                <option [value]="a.id" [selected]="a.id === me.id">&#64;{{ a.username }}</option>
-              }
-              <option value="add">Add another account…</option>
-              <option value="manage">Account settings…</option>
-              @if (me.admin) {
-                <option value="admin">Admin…</option>
-              }
-            </select>
-          </label>
+          <a routerLink="/" routerLinkActive="current" [routerLinkActiveOptions]="{ exact: true }">Feed</a>
+          <a routerLink="/messages" routerLinkActive="current">Messages</a>
+          <div class="menu" #menu>
+            <button type="button" #toggle aria-haspopup="true" [attr.aria-expanded]="open()" aria-controls="account-menu" (click)="open.set(!open())">
+              &#64;{{ me.username }} <span aria-hidden="true">▾</span>
+            </button>
+            @if (open()) {
+              <div id="account-menu" class="menu-items">
+                @for (a of api.accounts(); track a.id) {
+                  <button type="button" [attr.aria-current]="a.id === me.id ? 'true' : null" (click)="switchTo(a.id)">
+                    <strong>{{ a.display_name }}</strong> <span class="muted">&#64;{{ a.username }}</span>
+                  </button>
+                }
+                <hr />
+                <a [routerLink]="['/@' + me.username]" (click)="close()">My profile</a>
+                <a routerLink="/following" (click)="close()">Following</a>
+                <a routerLink="/account" (click)="close()">Account settings</a>
+                @if (me.admin) {
+                  <a routerLink="/admin" (click)="close()">Admin</a>
+                }
+                <a routerLink="/sign-in" (click)="close()">Add another account</a>
+              </div>
+            }
+          </div>
           <a routerLink="/compose" class="button primary">New post</a>
         } @else {
           <a routerLink="/sign-in">Sign in</a>
@@ -40,16 +52,27 @@ export class App {
   protected readonly api = inject(Api);
   private readonly router = inject(Router);
   protected readonly host = location.host;
+  protected readonly open = signal(false);
+  private readonly menu = viewChild<ElementRef<HTMLElement>>('menu');
+  private readonly toggle = viewChild<ElementRef<HTMLElement>>('toggle');
 
-  /** The account menu: pick who you are acting as, or go and add or manage accounts. */
-  protected choose(select: HTMLSelectElement): void {
-    const value = select.value;
-    if (value === 'add' || value === 'manage' || value === 'admin') {
-      // The menu should keep showing who is active, not the action just picked.
-      select.value = this.api.me()?.id ?? '';
-      this.router.navigate([{ add: '/sign-in', manage: '/account', admin: '/admin' }[value]]);
-    } else {
-      this.api.switchTo(value);
+  protected close(refocus = false): void {
+    if (this.open() && refocus) this.toggle()?.nativeElement.focus();
+    this.open.set(false);
+  }
+
+  protected outside(event: Event): void {
+    if (this.open() && !this.menu()?.nativeElement.contains(event.target as Node)) this.close();
+  }
+
+  /** Acts as another signed-in account. A page about the old account becomes the same page for the new one. */
+  protected switchTo(id: string): void {
+    const before = this.api.me();
+    this.api.switchTo(id);
+    this.close(true);
+    const now = this.api.me();
+    if (before && now && before.id !== now.id && this.router.url.split('?')[0] === '/@' + before.username) {
+      this.router.navigate(['/@' + now.username]);
     }
   }
 }

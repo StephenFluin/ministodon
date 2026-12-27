@@ -11,11 +11,11 @@ followers moved over.
 
 | Carries over | Does not |
 |---|---|
-| Account address and signing key, so other servers see the same account | The accounts your users follow, and their home timelines |
+| Account address and signing key, so other servers see the same account | Old home timelines (feeds start filling from the switch) |
 | Display name, bio, avatar, header, profile fields | Boosts your accounts made |
-| Followers on other servers | Followers that were on the same old server |
+| Followers on other servers, and the accounts on other servers each account follows | Followers and follows that were on the same old server |
 | Public posts, with images, video, descriptions and reply links | Followers-only and direct posts, polls |
-| Like, boost and reply counts on those posts | Bookmarks, lists, filters, mutes and blocks |
+| Like, boost and reply counts on those posts | Old direct messages, bookmarks, lists, filters, mutes and blocks |
 | Optionally, the login email, for Google sign-in | Passwords and app logins |
 
 Old post links keep working, including for accounts created on Mastodon 4.5 or later, whose
@@ -91,6 +91,8 @@ Open the web app too and look at profiles, pictures and a few posts.
 2. Export and import again on the real Ministodon server (repeating is safe; it adds what
    is new since the rehearsal).
 3. Set passwords or link Google accounts, and make someone an admin.
+   After DNS has moved, `ministodon feed backfill` puts posts that arrived in the meantime
+   into the feeds.
 4. Point DNS at the Ministodon server and get its certificate.
 5. Remove `MINISTODON_DELIVERY=off` if you set it, and restart.
 6. Post something and check it reaches a follower on another server.

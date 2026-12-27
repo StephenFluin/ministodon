@@ -143,3 +143,96 @@ mod tests {
         assert!(f.html.contains("and @eve@nowhere.test"));
     }
 }
+
+/// Makes HTML from another server safe to show: a short list of harmless tags, no attributes
+/// except links to http(s) addresses, and nothing from inside script or style.
+pub fn sanitize(html: &str) -> String {
+    const KEEP: &[&str] = &["p", "br", "a", "span", "strong", "b", "em", "i", "u", "s", "del", "code", "pre", "blockquote", "ul", "ol", "li"];
+    static HREF: OnceLock<Regex> = OnceLock::new();
+    let href = HREF.get_or_init(|| Regex::new(r#"(?is)\shref\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    let mut out = String::new();
+    // Open tags: what the source called it, and what was written for it.
+    let mut open: Vec<(String, &str)> = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at].replace('>', "&gt;"));
+        rest = &rest[at..];
+        // A lone "<" in running text is just a character.
+        if !rest[1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') {
+            out.push_str("&lt;");
+            rest = &rest[1..];
+            continue;
+        }
+        let Some(end) = rest.find('>') else {
+            out.push_str(&escape_html(rest));
+            rest = "";
+            break;
+        };
+        let tag = &rest[1..end];
+        rest = &rest[end + 1..];
+        let closing = tag.starts_with('/');
+        let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+        if name == "script" || name == "style" {
+            if !closing {
+                let close = format!("</{name}");
+                rest = match rest.to_ascii_lowercase().find(&close) {
+                    Some(i) => rest[i..].find('>').map(|j| &rest[i + j + 1..]).unwrap_or(""),
+                    None => "",
+                };
+            }
+            continue;
+        }
+        if closing {
+            if let Some(depth) = open.iter().rposition(|(source, _)| *source == name) {
+                for (_, written) in open.drain(depth..).rev() {
+                    out.push_str(&format!("</{written}>"));
+                }
+            }
+            continue;
+        }
+        let Some(kept) = KEEP.iter().find(|k| **k == name) else { continue };
+        match *kept {
+            "br" => out.push_str("<br>"),
+            "a" => {
+                let target = href.captures(tag).and_then(|c| c.get(1).or(c.get(2))).map(|m| m.as_str().trim().replace("&amp;", "&"));
+                match target.filter(|t| t.starts_with("https://") || t.starts_with("http://")) {
+                    Some(target) => {
+                        out.push_str(&format!(r#"<a href="{}" rel="nofollow noopener noreferrer" target="_blank">"#, escape_html(&target)));
+                        open.push((name, "a"));
+                    }
+                    None => {
+                        out.push_str("<span>");
+                        open.push((name, "span"));
+                    }
+                }
+            }
+            kept => {
+                out.push_str(&format!("<{kept}>"));
+                open.push((name, kept));
+            }
+        }
+    }
+    out.push_str(&rest.replace('>', "&gt;"));
+    for (_, written) in open.into_iter().rev() {
+        out.push_str(&format!("</{written}>"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize;
+
+    #[test]
+    fn other_servers_html_keeps_its_shape_and_loses_anything_that_runs() {
+        assert_eq!(
+            sanitize(r#"<p>Hi <a href="https://a.example/x?a=1&amp;b=2" class="mention" onclick="x()">there</a><br/>ok</p>"#),
+            r#"<p>Hi <a href="https://a.example/x?a=1&amp;b=2" rel="nofollow noopener noreferrer" target="_blank">there</a><br>ok</p>"#
+        );
+        assert_eq!(sanitize(r#"<p>a<script>alert(1)</script>b<STYLE>p{}</STYLE>c</p>"#), "<p>abc</p>");
+        assert_eq!(sanitize(r#"<a href="javascript:alert(1)">x</a><img src=x onerror=y><iframe src="https://e.example">"#), "<span>x</span>");
+        assert_eq!(sanitize("<p><b>unclosed <i>tags"), "<p><b>unclosed <i>tags</i></b></p>");
+        assert_eq!(sanitize("1 < 2 and <p>x</b></p></p>"), "1 &lt; 2 and <p>x</p>");
+        assert_eq!(sanitize(r#"<a href='https://e.example/"><svg onload=x>'>y</a>"#).matches('<').count(), 2);
+    }
+}

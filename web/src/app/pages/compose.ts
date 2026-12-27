@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Api } from '../api';
+import { HandleComplete } from '../handle-complete';
 
 interface Picked {
   file: File;
@@ -12,14 +13,14 @@ const LIMIT = 500;
 
 /** Write a post with images or a poll, as the active account. */
 @Component({
+  imports: [HandleComplete],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    @if (api.me(); as me) {
+    @if (api.me()) {
       <h1>{{ replyTo ? 'Add to thread' : 'New post' }}</h1>
-      <p class="muted">Posting as <strong>&#64;{{ me.username }}</strong>. Use the account menu above to post as someone else.</p>
       <form (submit)="$event.preventDefault(); send()">
         <label for="text">Post</label>
-        <textarea id="text" rows="6" [value]="text()" (input)="text.set($any($event.target).value)" [attr.aria-describedby]="'count'"></textarea>
+        <textarea id="text" rows="6" appHandles [value]="text()" (input)="text.set($any($event.target).value)" [attr.aria-describedby]="'count'"></textarea>
         <p id="count" class="small" [class.error]="left() < 0" [class.muted]="left() >= 0">{{ left() }} characters left</p>
 
         @if (!pollOn()) {

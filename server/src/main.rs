@@ -7,6 +7,7 @@
 mod admin;
 mod api;
 mod import;
+mod reading;
 mod sig;
 mod text;
 
@@ -80,6 +81,25 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE actors ADD COLUMN avatar TEXT;
      ALTER TABLE actors ADD COLUMN header TEXT;
      ALTER TABLE actors ADD COLUMN fields TEXT NOT NULL DEFAULT '[]';",
+    // The reading side: who each account follows, the posts those accounts send (cleaned
+    // HTML), each account's feed and direct messages, and which remote pictures may be shown.
+    "ALTER TABLE remote_actors ADD COLUMN username TEXT;
+     ALTER TABLE remote_actors ADD COLUMN name TEXT;
+     ALTER TABLE remote_actors ADD COLUMN avatar TEXT;
+     CREATE TABLE following (
+       actor_id INTEGER NOT NULL, uri TEXT NOT NULL, state TEXT NOT NULL, follow_id TEXT NOT NULL DEFAULT '',
+       created_at TEXT NOT NULL, UNIQUE (actor_id, uri));
+     CREATE TABLE remote_posts (
+       uri TEXT PRIMARY KEY, actor TEXT NOT NULL, content TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', url TEXT,
+       created_at TEXT NOT NULL, in_reply_to TEXT, attachments TEXT NOT NULL DEFAULT '[]', fetched_at INTEGER NOT NULL);
+     CREATE TABLE feed (
+       id INTEGER PRIMARY KEY, actor_id INTEGER NOT NULL, post_uri TEXT NOT NULL, boosted_by TEXT NOT NULL DEFAULT '',
+       kind TEXT NOT NULL, at TEXT NOT NULL, UNIQUE (actor_id, post_uri, boosted_by, kind));
+     CREATE INDEX feed_by_actor ON feed (actor_id, kind, id);
+     CREATE TABLE messages (
+       id TEXT PRIMARY KEY, actor_id INTEGER NOT NULL, recipient TEXT NOT NULL, content TEXT NOT NULL,
+       created_at TEXT NOT NULL, in_reply_to TEXT);
+     CREATE TABLE remote_media (url TEXT PRIMARY KEY);",
 ];
 
 struct App {
@@ -621,6 +641,7 @@ impl App {
             "INSERT OR REPLACE INTO remote_actors (uri, public_pem, inbox, url, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![actor.uri, actor.public_pem, actor.inbox, actor.url, unix()],
         )?;
+        reading::remember_actor(self, &actor.uri, &doc)?;
         Ok(actor)
     }
 
@@ -835,7 +856,7 @@ fn content_type(file: &str) -> &'static str {
 /// files by name, and for any other address its `index.html`, which then routes in the browser.
 async fn web(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path();
-    if ["/api/", "/auth/", "/ap/", "/users/", "/media/", "/.well-known/", "/nodeinfo/", "/inbox"].iter().any(|p| path.starts_with(p)) {
+    if ["/api/", "/auth/", "/ap/", "/proxy/", "/users/", "/media/", "/.well-known/", "/nodeinfo/", "/inbox"].iter().any(|p| path.starts_with(p)) {
         return not_found();
     }
     let wants_json = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|a| a.contains("json"));
@@ -963,7 +984,19 @@ async fn inbox(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap, body: 
         return reject(format!("signed by {} but the activity is from {claimed}", remote.uri));
     }
     match handle_activity(&app, &remote, &kind, &activity) {
-        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Ok(()) => {
+            // A boost names a post on a third server: fetch it after answering.
+            if let (true, Some(post)) = (kind == "Announce", activity["object"].as_str().map(str::to_string)) {
+                let (app, booster) = (app.clone(), remote.uri.clone());
+                let at = activity["published"].as_str().map(str::to_string).unwrap_or_else(now);
+                tokio::spawn(async move {
+                    if let Err(e) = reading::on_boost(&app, &booster, &post, &at).await {
+                        eprintln!("could not show a boost by {booster}: {e:#}");
+                    }
+                });
+            }
+            StatusCode::ACCEPTED.into_response()
+        }
         Err(e) => failure(e),
     }
 }
@@ -971,6 +1004,10 @@ async fn inbox(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap, body: 
 fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value) -> Result<()> {
     let object = &activity["object"];
     let object_id = object.as_str().or(object["id"].as_str()).unwrap_or("");
+    // The feed and direct messages. A post this side cannot use must not stop the rest.
+    if let Err(e) = reading::on_activity(app, &remote.uri, kind, activity) {
+        eprintln!("could not read a {kind} from {}: {e:#}", remote.uri);
+    }
     let local_actor = |uri: &str| app.local_username(uri).and_then(|u| app.local_actor(&u).ok().flatten());
     let interact = |post_id: &str, kind: &str, reference: &str| -> Result<()> {
         app.db.lock().unwrap().execute(
@@ -1200,6 +1237,15 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/sign_in", post(api::sign_in))
         .route("/api/ministodon/sign_out", post(api::sign_out))
         .route("/api/ministodon/password", post(api::change_password))
+        .route("/api/ministodon/feed", get(reading::feed))
+        .route("/api/ministodon/following", get(reading::following))
+        .route("/api/ministodon/follow", post(reading::follow_account))
+        .route("/api/ministodon/unfollow", post(reading::unfollow_account))
+        .route("/api/ministodon/conversations", get(reading::conversations))
+        .route("/api/ministodon/conversation", get(reading::conversation))
+        .route("/api/ministodon/messages", post(reading::send_message))
+        .route("/api/ministodon/handles", get(reading::handles))
+        .route("/proxy/media", get(reading::proxy_media))
         .route("/api/v1/directory", get(api::directory))
         .route("/api/v1/accounts/lookup", get(api::lookup))
         .route("/api/v1/accounts/{id}/statuses", get(api::account_statuses))
@@ -1207,6 +1253,20 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .fallback(get(web))
         .with_state(app.clone());
     tokio::spawn(delivery_worker(app.clone()));
+    let reader = app.clone();
+    tokio::spawn(async move {
+        let (mut tried, mut ticks) = (std::collections::HashSet::new(), 0u64);
+        loop {
+            if ticks % 180 == 0 {
+                if let Err(e) = reading::prune(&reader) {
+                    eprintln!("could not prune old posts: {e:#}");
+                }
+            }
+            reading::learn_accounts(&reader, &mut tried).await;
+            ticks += 1;
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        }
+    });
     // `ministodon import` runs as its own process: pick up the addresses it adds.
     let watcher = app.clone();
     tokio::spawn(async move {
@@ -1252,6 +1312,8 @@ const USAGE: &str = "usage:
   ministodon follower list <username>
   ministodon probe <username> <inbox url>      send one signed post straight to an inbox, print the answer
   ministodon queue                             pending and failed deliveries
+  ministodon follow <username> <user@domain>   follow an account on another server
+  ministodon feed backfill                     put already-received posts into feeds (after an import)
   ministodon import <export folder>            accounts, followers, posts and media from another
                                                server (see docs/migrating.md); safe to repeat
   ministodon backup <new file>                 consistent copy of the database, while running
@@ -1401,6 +1463,14 @@ async fn run(args: Vec<String>) -> Result<()> {
             let body = app.activity_json("Create", &post)?.to_string();
             let (status, text) = app.signed_post(&actor, inbox, body.as_bytes()).await?;
             println!("{inbox} answered {status} {text}");
+        }
+        ["feed", "backfill"] => {
+            println!("{} feed entries added from activities already received", reading::backfill(&app).await?);
+        }
+        ["follow", username, account] => {
+            let me = need_actor(&app, username)?;
+            let who = reading::follow(&app, &me, account).await?;
+            println!("{} asked to follow {}", me.username, who["acct"].as_str().unwrap_or(""));
         }
         ["queue"] => {
             let db = app.db.lock().unwrap();

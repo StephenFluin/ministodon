@@ -10,8 +10,8 @@ It is one Rust binary with the web app built in, and one SQLite file. On a small
 at about 10 MB of memory. A trimmed Mastodon 5 on the same machine (web, Sidekiq, streaming,
 Postgres and Redis) idled at about 1.1 GB.
 
-**Status: early.** It runs one small server. It publishes well; it does not yet read. Check
-the limits below before you rely on it.
+**Status: early.** It runs one small server. It publishes well and has a simple feed and
+direct messages. Check the limits below before you rely on it.
 
 ## Is it for you?
 
@@ -20,14 +20,15 @@ event, you mostly post, and you would rather not run Postgres, Redis and a job q
 
 It does not fit yet if you want to:
 
-- **Read the fediverse here.** There is no home timeline and no way to follow other
-  accounts. Keep an account elsewhere for reading.
+- **Do everything from the feed.** You can follow accounts, read their posts and boosts,
+  and exchange direct messages. You cannot yet like, boost or reply to other people's posts
+  from here, see notifications, or search.
 - **Use a phone app.** Mastodon apps need OAuth sign-in, which is not built. You post from
   the built-in web page or over the API.
 - **Run a community.** There is no sign-up, no moderation tools and no block lists. Accounts
   are created by whoever runs the server.
-- **Edit or delete posts**, post to followers only, or send direct messages. Every post is
-  public and stays.
+- **Edit or delete posts**, or post to followers only. Posts are public and stay; direct
+  messages go to one account.
 
 If those matter, look at [GoToSocial](https://gotosocial.org/) (single binary, works with
 Mastodon apps) or [Mastodon](https://joinmastodon.org/) itself.

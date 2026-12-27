@@ -189,6 +189,11 @@ def main():
                 where fo.target_account_id = {account_id} and f.domain is not null and f.suspended_at is null
                 order by fo.created_at"""
         )
+        following = db.rows(
+            f"""select t.uri from follows fo join accounts t on t.id = fo.target_account_id
+                where fo.account_id = {account_id} and t.domain is not null and t.suspended_at is null and t.uri <> ''
+                order by fo.created_at"""
+        )
         local_followers = db.rows(f"select count(*) as n from follows fo join accounts f on f.id = fo.account_id where fo.target_account_id = {account_id} and f.domain is null")[0]["n"]
 
         statuses = db.rows(
@@ -286,6 +291,7 @@ def main():
                 "avatar": a["avatar_file_name"] and copy(attachment_path("accounts/avatars", account_id, "original", a["avatar_file_name"]), f"avatar-{account_id}"),
                 "header": a["header_file_name"] and copy(attachment_path("accounts/headers", account_id, "original", a["header_file_name"]), f"header-{account_id}"),
                 "sign_in_emails": [a["email"]] if args.link_emails and a["email"] else [],
+                "following": [f["uri"] for f in following],
                 "followers": [{"uri": f["uri"], "inbox": f["inbox"], "since": iso(f["created_at"])} for f in followers if f["uri"] and f["inbox"]],
                 "posts": posts,
             }
@@ -297,7 +303,7 @@ def main():
             notes.append(f"{missing_media} media files missing from the backup")
         if a["suspended_at"] or a["moved_to_account_id"]:
             notes.append("NOTE: this account is suspended or has moved away")
-        print(f"{a['username']}: {base}/{path}, {len(followers)} followers, {len(posts)} posts, {sum(len(p['media']) for p in posts)} media files" + "".join(f"; {n}" for n in notes))
+        print(f"{a['username']}: {base}/{path}, {len(followers)} followers, follows {len(following)}, {len(posts)} posts, {sum(len(p['media']) for p in posts)} media files" + "".join(f"; {n}" for n in notes))
 
     target = out / "export.json"
     with open(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:

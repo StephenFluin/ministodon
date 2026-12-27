@@ -78,6 +78,47 @@ export interface Status {
   poll: Poll | null;
 }
 
+/** An account on any server, as the reading side shows it. */
+export interface Person {
+  uri: string;
+  /** `user@domain`, or just the domain while the server has not learned the name yet. */
+  acct: string;
+  name: string;
+  avatar: string;
+  url: string;
+  local: boolean;
+  /** Only in the list of followed accounts: `pending` until their server accepts. */
+  state?: string;
+}
+
+/** A post from another server. Its HTML was cleaned by our server. */
+export interface RemotePost {
+  id: string;
+  uri: string;
+  url: string;
+  content: string;
+  /** A content warning, when the author set one. */
+  summary: string;
+  created_at: string;
+  account: Person;
+  boosted_by: Person | null;
+  attachments: { url: string; type: string; description: string }[];
+}
+
+export interface Message {
+  id: string;
+  mine: boolean;
+  content: string;
+  created_at: string;
+  attachments: { url: string; type: string; description: string }[];
+}
+
+export interface Conversation {
+  with: Person;
+  last_at: string;
+  count: number;
+}
+
 export interface NewPoll {
   options: string[];
   expires_in: number;
@@ -227,5 +268,31 @@ export class Api {
 
   post(status: string, opts: { mediaIds?: string[]; replyTo?: string; poll?: NewPoll } = {}): Promise<Status> {
     return this.call('/api/v1/statuses', this.json({ status, media_ids: opts.mediaIds ?? [], in_reply_to_id: opts.replyTo, poll: opts.poll, visibility: 'public' }));
+  }
+
+  feed(olderThan?: string): Promise<{ items: RemotePost[]; next: string | null }> {
+    return this.call('/api/ministodon/feed' + (olderThan ? `?max_id=${olderThan}` : ''));
+  }
+  following(): Promise<Person[]> {
+    return this.call('/api/ministodon/following');
+  }
+  follow(account: string): Promise<Person> {
+    return this.call('/api/ministodon/follow', this.json({ account }));
+  }
+  unfollow(uri: string): Promise<void> {
+    return this.call('/api/ministodon/unfollow', this.json({ uri }));
+  }
+  conversations(): Promise<Conversation[]> {
+    return this.call('/api/ministodon/conversations');
+  }
+  conversation(withUri: string): Promise<{ with: Person; items: Message[] }> {
+    return this.call('/api/ministodon/conversation?with=' + encodeURIComponent(withUri));
+  }
+  sendMessage(to: string, text: string): Promise<Message> {
+    return this.call('/api/ministodon/messages', this.json({ to, text }));
+  }
+  /** Accounts whose handle or name starts with what was typed. */
+  handles(q: string): Promise<Person[]> {
+    return this.call('/api/ministodon/handles?q=' + encodeURIComponent(q));
   }
 }

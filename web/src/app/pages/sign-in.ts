@@ -7,12 +7,8 @@ import { Api, ApiError } from '../api';
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <h1>{{ api.me() ? 'Add another account' : 'Sign in' }}</h1>
-    @if (api.me(); as me) {
-      <p class="muted">You are signed in as &#64;{{ me.username }}. Signing in here adds a second account you can switch to.</p>
-    }
     @if (google()) {
       <p><a class="button primary" href="/auth/google">Sign in with Google</a></p>
-      <p class="muted small">Signs you in to every account linked to your Google account.</p>
       <h2>Or with a password</h2>
     }
     <form (submit)="$event.preventDefault(); signIn(username.value, password.value)">

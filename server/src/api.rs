@@ -66,6 +66,7 @@ fn account_entity(app: &App, a: &LocalActor) -> Result<Value> {
     let followers: i64 = db.query_row("SELECT count(*) FROM followers WHERE actor_id = ?1", params![a.id], |r| r.get(0))?;
     let (statuses, last): (i64, Option<String>) =
         db.query_row("SELECT count(*), max(created_at) FROM posts WHERE actor_id = ?1", params![a.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let following: i64 = db.query_row("SELECT count(*) FROM following WHERE actor_id = ?1", params![a.id], |r| r.get(0))?;
     let picture = |file: &Option<String>| file.as_ref().map(|f| app.media_url(f)).unwrap_or_default();
     let (avatar, header) = (picture(&a.avatar), picture(&a.header));
     Ok(json!({
@@ -86,7 +87,7 @@ fn account_entity(app: &App, a: &LocalActor) -> Result<Value> {
         "header": header,
         "header_static": header,
         "followers_count": followers,
-        "following_count": 0,
+        "following_count": following,
         "statuses_count": statuses,
         "last_status_at": last.map(|t| t[..10].to_string()),
         "emojis": [],

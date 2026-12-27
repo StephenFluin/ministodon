@@ -121,6 +121,18 @@ pub fn run(app: &App, dir: &Path) -> Result<String> {
             }
         }
 
+        // The other servers already count these accounts as followers, so nothing is sent.
+        let mut following = 0;
+        {
+            let db = app.db.lock().unwrap();
+            for uri in list(account, "following").filter_map(Value::as_str).filter(|u| crate::safe_url(u).is_ok()) {
+                following += db.execute(
+                    "INSERT OR IGNORE INTO following (actor_id, uri, state, created_at) VALUES (?1, ?2, 'accepted', ?3)",
+                    params![actor.id, uri, crate::now()],
+                )?;
+            }
+        }
+
         let (mut posts, mut media, mut skipped) = (0, 0, 0);
         for post in list(account, "posts") {
             let id = text_of(post, "id");
@@ -185,7 +197,7 @@ pub fn run(app: &App, dir: &Path) -> Result<String> {
         }
         writeln!(
             report,
-            "{username}: {} ({}), {followers} followers added, {posts} posts and {media} media files added{}",
+            "{username}: {} ({}), {followers} followers added, {following} follows added, {posts} posts and {media} media files added{}",
             if existing.is_some() { "updated" } else { "created" },
             app.actor_uri(username),
             if skipped > 0 { format!(", {skipped} posts already here") } else { String::new() },
@@ -218,6 +230,7 @@ mod tests {
                 "created_at": "2025-12-10T00:00:00Z", "summary": "Hello #world", "avatar": "files/me.jpg",
                 "fields": [{ "name": "Site", "value": "https://example.com" }, { "name": "Where", "value": "<Here>" }],
                 "sign_in_emails": ["Owner@Example.com"],
+                "following": ["https://far.example/users/star", "http://10.0.0.1/users/x"],
                 "followers": [
                     { "uri": "https://far.example/users/fan", "inbox": "https://far.example/inbox", "since": "2026-01-01T00:00:00Z" },
                     { "uri": "http://10.0.0.1/users/x", "inbox": "http://10.0.0.1/inbox" },
@@ -235,7 +248,7 @@ mod tests {
         std::fs::write(dir.join("export.json"), export.to_string()).unwrap();
 
         let report = run(&app, &dir).unwrap();
-        assert!(report.contains("created (https://mini.test/ap/users/1234), 1 followers added, 1 posts and 1 media files added"), "{report}");
+        assert!(report.contains("created (https://mini.test/ap/users/1234), 1 followers added, 1 follows added, 1 posts and 1 media files added"), "{report}");
         let events = app.local_actor("events").unwrap().unwrap();
         let actor = app.actor_json(&events);
         assert_eq!(actor["id"], "https://mini.test/ap/users/1234");
@@ -278,7 +291,7 @@ mod tests {
         assert_eq!(queued, 0);
 
         let again = run(&app, &dir).unwrap();
-        assert!(again.contains("updated") && again.contains("0 followers added, 0 posts and 0 media files added, 1 posts already here"), "{again}");
+        assert!(again.contains("updated") && again.contains("0 followers added, 0 follows added, 0 posts and 0 media files added, 1 posts already here"), "{again}");
 
         // A different key for the same name, another domain, or a path outside the folder is refused.
         let mut other = export.clone();

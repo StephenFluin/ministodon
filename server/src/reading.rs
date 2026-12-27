@@ -1,0 +1,864 @@
+//! The reading side: following accounts on other servers, keeping what they post for the
+//! home feed, and direct messages in both directions.
+//!
+//! Everything kept here came from other servers and is treated as hostile: HTML is reduced to
+//! a short list of harmless tags before it is stored, and pictures are only ever loaded
+//! through this server, from addresses a stored post or profile named.
+
+use crate::{api, failure, now, safe_url, text, unix, App, LocalActor, RemoteActor, AP_CONTEXT, AP_JSON, PUBLIC};
+use anyhow::{bail, Context, Result};
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+const KEEP_DAYS: i64 = 30;
+const MAX_PROXIED: usize = 25 * 1024 * 1024;
+
+fn host_of(uri: &str) -> String {
+    reqwest::Url::parse(uri).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// The address pictures from other servers are shown from: this server fetches them, so a
+/// reader's browser never talks to the other server.
+fn proxied(url: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    let encoded: String = url
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    format!("/proxy/media?u={encoded}")
+}
+
+fn strings(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(items) => items.iter().filter_map(|i| i.as_str().or(i["id"].as_str()).map(str::to_string)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn first_link(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => items.iter().find_map(first_link),
+        Value::Object(_) => v["href"].as_str().or(v["url"].as_str()).map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Keeps the parts of an actor document the reading side shows: handle, name and picture.
+pub fn remember_actor(app: &App, uri: &str, doc: &Value) -> Result<()> {
+    let avatar = first_link(&doc["icon"]).filter(|u| safe_url(u).is_ok());
+    let db = app.db.lock().unwrap();
+    db.execute(
+        "UPDATE remote_actors SET username = ?2, name = ?3, avatar = ?4 WHERE uri = ?1",
+        params![uri, doc["preferredUsername"].as_str(), doc["name"].as_str().filter(|n| !n.trim().is_empty()), avatar],
+    )?;
+    if let Some(avatar) = avatar {
+        db.execute("INSERT OR IGNORE INTO remote_media (url) VALUES (?1)", params![avatar])?;
+    }
+    Ok(())
+}
+
+/// Who an account is, for display: `{uri, acct, name, avatar, url, local}`.
+fn person(app: &App, uri: &str) -> Value {
+    if let Some(a) = app.local_username(uri).and_then(|name| app.local_actor(&name).ok().flatten()) {
+        return json!({
+            "uri": uri, "acct": format!("{}@{}", a.username, app.domain), "name": a.name, "local": true,
+            "avatar": a.avatar.as_ref().map(|f| app.media_url(f)).unwrap_or_default(),
+            "url": format!("{}/@{}", app.base(), a.username),
+        });
+    }
+    let known: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT username, name, avatar, url FROM remote_actors WHERE uri = ?1", params![uri], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()
+        .unwrap_or(None);
+    let (username, name, avatar, url) = known.unwrap_or((None, None, None, None));
+    let host = host_of(uri);
+    let acct = match &username {
+        Some(u) => format!("{u}@{host}"),
+        None => host.clone(),
+    };
+    json!({
+        "uri": uri, "acct": acct, "name": name.or(username).unwrap_or(host), "local": false,
+        "avatar": proxied(avatar.as_deref().unwrap_or("")), "url": url.unwrap_or_else(|| uri.to_string()),
+    })
+}
+
+/// Local accounts that follow this remote account.
+fn local_followers(app: &App, uri: &str) -> Result<Vec<i64>> {
+    let db = app.db.lock().unwrap();
+    let mut q = db.prepare("SELECT actor_id FROM following WHERE uri = ?1")?;
+    let ids = q.query_map(params![uri], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+fn is_public(recipients: &[String]) -> bool {
+    recipients.iter().any(|r| r == PUBLIC || r == "as:Public" || r == "Public")
+}
+
+/// Stores a post from another server, cleaned. Returns its address and when it was written.
+/// The post must be by `author`, on the author's own server.
+fn store_note(app: &App, object: &Value, author: &str) -> Result<(String, String)> {
+    let uri = object["id"].as_str().context("post has no id")?;
+    let kind = object["type"].as_str().unwrap_or("");
+    if !["Note", "Question", "Article", "Page", "Video", "Audio", "Event"].contains(&kind) {
+        bail!("a {kind} is not a post");
+    }
+    if strings(&object["attributedTo"]).first().map(String::as_str) != Some(author) {
+        bail!("post {uri} is not by {author}");
+    }
+    if safe_url(uri)?.host_str() != safe_url(author)?.host_str() {
+        bail!("post {uri} is not on its author's server");
+    }
+    let url = first_link(&object["url"]).filter(|u| safe_url(u).is_ok()).unwrap_or_else(|| uri.to_string());
+    let mut content = text::sanitize(object["content"].as_str().unwrap_or(""));
+    if let Some(title) = object["name"].as_str().filter(|_| kind != "Note" && kind != "Question") {
+        // Articles and videos: the title and a link, not the whole body.
+        let link = text::escape_html(&url);
+        content = format!(r#"<p><strong>{}</strong></p><p><a href="{link}" rel="nofollow noopener noreferrer" target="_blank">{link}</a></p>"#, text::escape_html(title));
+    }
+    let options: Vec<String> = object["oneOf"]
+        .as_array()
+        .or(object["anyOf"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["name"].as_str().map(text::escape_html))
+        .collect();
+    if !options.is_empty() {
+        content.push_str(&format!("<p>Poll: {}</p>", options.join(" · ")));
+    }
+    let attachments: Vec<Value> = object["attachment"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let url = first_link(&a["url"]).filter(|u| safe_url(u).is_ok())?;
+            let mime = a["mediaType"].as_str().unwrap_or("");
+            let kind = ["image", "video", "audio"].into_iter().find(|k| mime.starts_with(k))?;
+            Some(json!({ "url": url, "type": kind, "description": a["name"].as_str().unwrap_or("") }))
+        })
+        .take(8)
+        .collect();
+    let looks_like_a_time = |t: &&str| t.len() >= 20 && t.as_bytes()[4] == b'-' && t.as_bytes()[10] == b'T' && t.is_ascii();
+    let created_at = object["published"].as_str().filter(looks_like_a_time).map(str::to_string).unwrap_or_else(now);
+    let db = app.db.lock().unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO remote_posts (uri, actor, content, summary, url, created_at, in_reply_to, attachments, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            uri,
+            author,
+            content,
+            object["summary"].as_str().unwrap_or(""),
+            url,
+            created_at,
+            object["inReplyTo"].as_str(),
+            json!(attachments).to_string(),
+            unix()
+        ],
+    )?;
+    for a in &attachments {
+        db.execute("INSERT OR IGNORE INTO remote_media (url) VALUES (?1)", params![a["url"].as_str()])?;
+    }
+    Ok((uri.to_string(), created_at))
+}
+
+fn add_to_feed(app: &App, actor_id: i64, post_uri: &str, boosted_by: &str, kind: &str, at: &str) -> Result<()> {
+    app.db.lock().unwrap().execute(
+        "INSERT OR IGNORE INTO feed (actor_id, post_uri, boosted_by, kind, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![actor_id, post_uri, boosted_by, kind, at],
+    )?;
+    Ok(())
+}
+
+/// What an activity from `sender` means for the reading side. The caller has already checked
+/// that `sender` signed it.
+pub fn on_activity(app: &App, sender: &str, kind: &str, activity: &Value) -> Result<()> {
+    let object = &activity["object"];
+    let object_id = object.as_str().or(object["id"].as_str()).unwrap_or("");
+    match kind {
+        "Create" if object.is_object() => {
+            let mut recipients = strings(&activity["to"]);
+            for list in [&activity["cc"], &object["to"], &object["cc"]] {
+                recipients.extend(strings(list));
+            }
+            let open = is_public(&recipients) || recipients.iter().any(|r| r.ends_with("/followers"));
+            let (mut homes, mut directs) = (Vec::new(), Vec::new());
+            if open {
+                // Replies show only when they continue the author's own thread or answer us.
+                let relevant = match object["inReplyTo"].as_str() {
+                    None => true,
+                    Some(parent) => {
+                        app.local_post_id(parent).is_some()
+                            || app
+                                .db
+                                .lock()
+                                .unwrap()
+                                .query_row("SELECT 1 FROM remote_posts WHERE uri = ?1 AND actor = ?2", params![parent, sender], |_| Ok(()))
+                                .optional()?
+                                .is_some()
+                    }
+                };
+                if relevant {
+                    homes = local_followers(app, sender)?;
+                }
+            } else {
+                for r in &recipients {
+                    if let Some(local) = app.local_username(r).and_then(|name| app.local_actor(&name).ok().flatten()) {
+                        directs.push(local.id);
+                    }
+                }
+            }
+            if homes.is_empty() && directs.is_empty() {
+                return Ok(());
+            }
+            let (uri, at) = store_note(app, object, sender)?;
+            for id in homes {
+                add_to_feed(app, id, &uri, "", "home", &at)?;
+            }
+            for id in directs {
+                add_to_feed(app, id, &uri, "", "direct", &at)?;
+            }
+        }
+        "Update" if object.is_object() => {
+            let known = app
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT 1 FROM remote_posts WHERE uri = ?1 AND actor = ?2", params![object_id, sender], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if known {
+                store_note(app, object, sender)?;
+            }
+        }
+        "Delete" => {
+            let db = app.db.lock().unwrap();
+            if object_id == sender {
+                db.execute("DELETE FROM feed WHERE boosted_by = ?1 OR post_uri IN (SELECT uri FROM remote_posts WHERE actor = ?1)", params![sender])?;
+                db.execute("DELETE FROM remote_posts WHERE actor = ?1", params![sender])?;
+                db.execute("DELETE FROM following WHERE uri = ?1", params![sender])?;
+            } else if db.execute("DELETE FROM remote_posts WHERE uri = ?1 AND actor = ?2", params![object_id, sender])? > 0 {
+                db.execute("DELETE FROM feed WHERE post_uri = ?1", params![object_id])?;
+            }
+        }
+        "Accept" | "Reject" => {
+            // The answer to a Follow of ours: it names the Follow by id, or carries it whole.
+            let db = app.db.lock().unwrap();
+            let local: Option<i64> = match object["actor"].as_str().and_then(|uri| app.local_username(uri)) {
+                Some(name) => db.query_row("SELECT id FROM actors WHERE username = ?1 COLLATE NOCASE", params![name], |r| r.get(0)).optional()?,
+                None => db
+                    .query_row("SELECT actor_id FROM following WHERE follow_id = ?1 AND uri = ?2", params![object_id, sender], |r| r.get(0))
+                    .optional()?,
+            };
+            if let Some(local) = local {
+                if kind == "Accept" {
+                    db.execute("UPDATE following SET state = 'accepted' WHERE actor_id = ?1 AND uri = ?2", params![local, sender])?;
+                } else {
+                    db.execute("DELETE FROM following WHERE actor_id = ?1 AND uri = ?2", params![local, sender])?;
+                }
+            }
+        }
+        "Undo" if object["type"] == "Announce" => {
+            let target = object["object"].as_str().or(object["object"]["id"].as_str()).unwrap_or("");
+            app.db.lock().unwrap().execute("DELETE FROM feed WHERE boosted_by = ?1 AND post_uri = ?2", params![sender, target])?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl App {
+    /// Fetches a document from another server, signed as our first account so that servers
+    /// which only answer signed requests answer too.
+    async fn signed_get(&self, uri: &str) -> Result<Value> {
+        let url = safe_url(uri)?;
+        let mut req = self.http.get(url.clone()).header("accept", AP_JSON);
+        if let Some(me) = self.first_actor()? {
+            let key_id = format!("{}#main-key", self.actor_uri(&me.username));
+            for (name, value) in crate::sig::sign_request(&me.private_pem, &key_id, "GET", &url, None)? {
+                req = req.header(name, value);
+            }
+        }
+        let res = req.send().await?;
+        if !res.status().is_success() {
+            bail!("{uri} answered {}", res.status());
+        }
+        res.json().await.context("the answer is not JSON")
+    }
+
+    /// An account from what a person typed: `user@domain`, `@user@domain` or its address.
+    async fn find_account(&self, typed: &str) -> Result<RemoteActor> {
+        let typed = typed.trim();
+        let remote = if typed.starts_with("https://") {
+            self.remote_actor(typed, false).await?
+        } else {
+            let (user, domain) = typed.trim_start_matches('@').split_once('@').context("write the account as user@domain")?;
+            if domain.eq_ignore_ascii_case(&self.domain) {
+                bail!("{user} is an account on this server");
+            }
+            // An account this server already knows needs no lookup.
+            let known: Option<String> = self
+                .db
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT uri FROM remote_actors WHERE username = ?1 COLLATE NOCASE AND uri LIKE ?2 ESCAPE '\\'",
+                    params![user, format!("https://{}/%", domain.to_lowercase().replace('_', "\\_").replace('%', ""))],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match known {
+                Some(uri) => self.remote_actor(&uri, false).await?,
+                None => self.resolve_mention(user, domain).await.with_context(|| format!("could not find {user}@{domain}"))?,
+            }
+        };
+        if self.local_username(&remote.uri).is_some() {
+            bail!("that is an account on this server");
+        }
+        Ok(remote)
+    }
+}
+
+/// A followed account boosted something: fetch the post it points at and show it to the
+/// followers. Runs after the inbox has answered, since it has to ask another server.
+pub async fn on_boost(app: &App, booster: &str, post_uri: &str, at: &str) -> Result<()> {
+    let followers = local_followers(app, booster)?;
+    if followers.is_empty() || app.local_post_id(post_uri).is_some() {
+        return Ok(());
+    }
+    let known = app.db.lock().unwrap().query_row("SELECT 1 FROM remote_posts WHERE uri = ?1", params![post_uri], |_| Ok(())).optional()?.is_some();
+    if !known {
+        let doc = app.signed_get(post_uri).await?;
+        if doc["id"].as_str() != Some(post_uri) {
+            bail!("{post_uri} answered with a different post");
+        }
+        let recipients: Vec<String> = [&doc["to"], &doc["cc"]].into_iter().flat_map(strings).collect();
+        if !is_public(&recipients) {
+            bail!("{post_uri} is not public");
+        }
+        let author = strings(&doc["attributedTo"]).into_iter().next().context("boosted post has no author")?;
+        store_note(app, &doc, &author)?;
+        // For the author's name and picture; the post shows without them if this fails.
+        let _ = app.remote_actor(&author, false).await;
+    }
+    for id in followers {
+        add_to_feed(app, id, post_uri, booster, "home", at)?;
+    }
+    Ok(())
+}
+
+/// Starts following an account: recorded as pending until its server accepts.
+pub async fn follow(app: &App, me: &LocalActor, typed: &str) -> Result<Value> {
+    let remote = app.find_account(typed).await?;
+    let mine = app.actor_uri(&me.username);
+    let follow_id = format!("{mine}#follows/{}", rand::random::<u64>());
+    let added = app.db.lock().unwrap().execute(
+        "INSERT OR IGNORE INTO following (actor_id, uri, state, follow_id, created_at) VALUES (?1, ?2, 'pending', ?3, ?4)",
+        params![me.id, remote.uri, follow_id, now()],
+    )?;
+    if added > 0 {
+        let activity = json!({ "@context": AP_CONTEXT, "id": follow_id, "type": "Follow", "actor": mine, "object": remote.uri });
+        app.enqueue(me.id, &remote.inbox, &activity)?;
+    }
+    Ok(person(app, &remote.uri))
+}
+
+pub async fn unfollow(app: &App, me: &LocalActor, uri: &str) -> Result<()> {
+    let follow_id: Option<String> = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT follow_id FROM following WHERE actor_id = ?1 AND uri = ?2", params![me.id, uri], |r| r.get(0))
+        .optional()?;
+    let Some(follow_id) = follow_id else { return Ok(()) };
+    app.db.lock().unwrap().execute("DELETE FROM following WHERE actor_id = ?1 AND uri = ?2", params![me.id, uri])?;
+    let mine = app.actor_uri(&me.username);
+    // Follows carried over from another server have no id of ours; servers match on who and whom.
+    let follow_id = if follow_id.is_empty() { format!("{mine}#follows/moved") } else { follow_id };
+    let undo = json!({
+        "@context": AP_CONTEXT,
+        "id": format!("{follow_id}/undo"),
+        "type": "Undo",
+        "actor": mine,
+        "object": { "id": follow_id, "type": "Follow", "actor": mine, "object": uri },
+    });
+    // The inbox comes from the cache: asking the server again could fail for an account that is gone.
+    let inbox: Option<String> = app.db.lock().unwrap().query_row("SELECT inbox FROM remote_actors WHERE uri = ?1", params![uri], |r| r.get(0)).optional()?;
+    let inbox = match inbox {
+        Some(inbox) => inbox,
+        None => app.remote_actor(uri, false).await?.inbox,
+    };
+    app.enqueue(me.id, &inbox, &undo)
+}
+
+/// Sends a post only its recipient can see. Returns the stored message.
+pub async fn send_direct(app: &App, me: &LocalActor, to: &str, body: &str) -> Result<Value> {
+    let body = body.trim();
+    if body.is_empty() || body.chars().count() > 5000 {
+        bail!("a message needs 1 to 5000 characters");
+    }
+    let remote = app.find_account(to).await?;
+    let them = person(app, &remote.uri);
+    let handle = them["acct"].as_str().filter(|a| a.contains('@')).context("that account's handle is not known yet; try again in a moment")?.to_string();
+    // Mastodon shows a direct post only to accounts it mentions.
+    let already = text::find_mentions(body).iter().any(|(u, d)| format!("{u}@{d}").eq_ignore_ascii_case(&handle));
+    let written = if already { body.to_string() } else { format!("@{handle} {body}") };
+    let links = HashMap::from([(handle.to_lowercase(), remote.url.clone())]);
+    let formatted = text::format(&written, &app.base(), &links);
+    let mine = app.actor_uri(&me.username);
+    let id = crate::new_id();
+    let uri = format!("{mine}/statuses/{id}");
+    let created_at = now();
+    // Threads under their last message to us, so their client shows a conversation.
+    let in_reply_to: Option<String> = app
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT p.uri FROM feed f JOIN remote_posts p ON p.uri = f.post_uri
+             WHERE f.actor_id = ?1 AND f.kind = 'direct' AND p.actor = ?2 ORDER BY f.id DESC LIMIT 1",
+            params![me.id, remote.uri],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let note = json!({
+        "id": uri, "type": "Note", "published": created_at, "attributedTo": mine, "inReplyTo": in_reply_to,
+        "content": formatted.html, "url": uri, "to": [remote.uri], "cc": [],
+        "tag": [{ "type": "Mention", "href": remote.uri, "name": format!("@{handle}") }], "attachment": [],
+    });
+    let activity = json!({
+        "@context": AP_CONTEXT, "id": format!("{uri}/activity"), "type": "Create", "actor": mine,
+        "published": created_at, "to": [remote.uri], "cc": [], "object": note,
+    });
+    app.db.lock().unwrap().execute(
+        "INSERT INTO messages (id, actor_id, recipient, content, created_at, in_reply_to) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, me.id, remote.uri, formatted.html, created_at, in_reply_to],
+    )?;
+    app.enqueue(me.id, &remote.inbox, &activity)?;
+    Ok(json!({ "id": id, "mine": true, "content": formatted.html, "created_at": created_at, "attachments": [] }))
+}
+
+/// Forgets old feed posts, posts nothing points at any more, and raw received activities.
+pub fn prune(app: &App) -> Result<()> {
+    let db = app.db.lock().unwrap();
+    db.execute("DELETE FROM feed WHERE kind = 'home' AND at < ?1", params![crate::iso(unix() - KEEP_DAYS * 86_400)])?;
+    db.execute("DELETE FROM remote_posts WHERE fetched_at < ?1 AND uri NOT IN (SELECT post_uri FROM feed)", params![unix() - 86_400])?;
+    db.execute("DELETE FROM received WHERE received_at < ?1", params![crate::iso(unix() - 7 * 86_400)])?;
+    Ok(())
+}
+
+/// Learns the names and pictures of followers and followed accounts, a few at a time.
+pub async fn learn_accounts(app: &App, tried: &mut HashSet<String>) {
+    let unknown: Vec<String> = {
+        let db = app.db.lock().unwrap();
+        let Ok(mut q) = db.prepare(
+            "SELECT uri FROM (SELECT uri FROM following UNION SELECT uri FROM followers)
+             WHERE uri NOT IN (SELECT uri FROM remote_actors WHERE username IS NOT NULL)",
+        ) else {
+            return;
+        };
+        let rows = q.query_map([], |r| r.get::<_, String>(0)).and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>());
+        rows.unwrap_or_default()
+    };
+    for uri in unknown.into_iter().filter(|u| !tried.contains(u)).take(3).collect::<Vec<_>>() {
+        tried.insert(uri.clone());
+        let _ = app.remote_actor(&uri, true).await;
+    }
+}
+
+/// Runs stored activities through the reading side again: after follows are imported, posts
+/// that arrived before then appear in the feed.
+pub async fn backfill(app: &App) -> Result<usize> {
+    let stored: Vec<(String, String, String)> = {
+        let db = app.db.lock().unwrap();
+        let mut q = db.prepare("SELECT actor, type, body FROM received WHERE type IN ('Create', 'Announce') ORDER BY id")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    let before: i64 = app.db.lock().unwrap().query_row("SELECT count(*) FROM feed", [], |r| r.get(0))?;
+    for (sender, kind, body) in stored {
+        let Ok(activity) = serde_json::from_str::<Value>(&body) else { continue };
+        let outcome = if kind == "Announce" {
+            match activity["object"].as_str() {
+                Some(post) => on_boost(app, &sender, post, activity["published"].as_str().unwrap_or(&now())).await,
+                None => Ok(()),
+            }
+        } else {
+            on_activity(app, &sender, &kind, &activity)
+        };
+        if let Err(e) = outcome {
+            eprintln!("skipped one {kind} from {sender}: {e:#}");
+        }
+    }
+    let after: i64 = app.db.lock().unwrap().query_row("SELECT count(*) FROM feed", [], |r| r.get(0))?;
+    Ok((after - before) as usize)
+}
+
+// ---- What the web app asks for ----
+
+macro_rules! signed_in {
+    ($app:expr, $headers:expr) => {
+        match api::authenticate(&$app, &$headers) {
+            Ok(actor) => actor,
+            Err(response) => return response,
+        }
+    };
+}
+
+fn refused(e: anyhow::Error) -> Response {
+    api::error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}"))
+}
+
+type Row = (i64, String, String, String, String, String, String, String, Option<String>, String);
+
+fn post_entity(app: &App, row: Row) -> Value {
+    let (id, uri, boosted_by, author, content, summary, url, created_at, in_reply_to, attachments) = row;
+    let attachments: Vec<Value> = serde_json::from_str::<Vec<Value>>(&attachments)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| json!({ "url": proxied(a["url"].as_str().unwrap_or("")), "type": a["type"], "description": a["description"] }))
+        .collect();
+    json!({
+        "id": id.to_string(), "uri": uri, "url": url, "content": content, "summary": summary, "created_at": created_at,
+        "in_reply_to": in_reply_to, "attachments": attachments, "account": person(app, &author),
+        "boosted_by": if boosted_by.is_empty() { Value::Null } else { person(app, &boosted_by) },
+    })
+}
+
+fn feed_rows(app: &App, actor_id: i64, kind: &str, before: i64, limit: i64, only_from: Option<&str>) -> Result<Vec<Row>> {
+    let db = app.db.lock().unwrap();
+    let mut q = db.prepare(
+        "SELECT f.id, p.uri, f.boosted_by, p.actor, p.content, p.summary, coalesce(p.url, p.uri), p.created_at, p.in_reply_to, p.attachments
+         FROM feed f JOIN remote_posts p ON p.uri = f.post_uri
+         WHERE f.actor_id = ?1 AND f.kind = ?2 AND (?3 = 0 OR f.id < ?3) AND (?5 IS NULL OR p.actor = ?5)
+         ORDER BY f.id DESC LIMIT ?4",
+    )?;
+    let rows = q
+        .query_map(params![actor_id, kind, before, limit, only_from], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+/// The home feed: posts and boosts from followed accounts, newest first.
+pub async fn feed(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let me = signed_in!(app, headers);
+    let before = q.get("max_id").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(20).clamp(1, 40);
+    match feed_rows(&app, me.id, "home", before, limit + 1, None) {
+        Ok(mut rows) => {
+            let more = rows.len() as i64 > limit;
+            rows.truncate(limit as usize);
+            let next = rows.last().map(|r| r.0.to_string()).filter(|_| more);
+            let items: Vec<Value> = rows.into_iter().map(|r| post_entity(&app, r)).collect();
+            axum::Json(json!({ "items": items, "next": next })).into_response()
+        }
+        Err(e) => failure(e),
+    }
+}
+
+pub async fn following(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let me = signed_in!(app, headers);
+    let rows: Result<Vec<(String, String)>> = (|| {
+        let db = app.db.lock().unwrap();
+        let mut q = db.prepare("SELECT uri, state FROM following WHERE actor_id = ?1 ORDER BY created_at DESC, uri")?;
+        let rows = q.query_map(params![me.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    })();
+    match rows {
+        Ok(rows) => {
+            let list: Vec<Value> = rows
+                .into_iter()
+                .map(|(uri, state)| {
+                    let mut p = person(&app, &uri);
+                    p["state"] = json!(state);
+                    p
+                })
+                .collect();
+            axum::Json(list).into_response()
+        }
+        Err(e) => failure(e),
+    }
+}
+
+fn body_text(body: &[u8], key: &str) -> String {
+    serde_json::from_slice::<Value>(body).ok().and_then(|v| v[key].as_str().map(str::to_string)).unwrap_or_default()
+}
+
+pub async fn follow_account(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let me = signed_in!(app, headers);
+    match follow(&app, &me, &body_text(&body, "account")).await {
+        Ok(person) => axum::Json(person).into_response(),
+        Err(e) => refused(e),
+    }
+}
+
+pub async fn unfollow_account(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let me = signed_in!(app, headers);
+    match unfollow(&app, &me, &body_text(&body, "uri")).await {
+        Ok(()) => axum::Json(json!({})).into_response(),
+        Err(e) => refused(e),
+    }
+}
+
+/// Conversations, newest first: who with, when the last message was, and how many.
+pub async fn conversations(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let me = signed_in!(app, headers);
+    let rows: Result<Vec<(String, String, i64)>> = (|| {
+        let db = app.db.lock().unwrap();
+        let mut q = db.prepare(
+            "SELECT who, max(at), count(*) FROM (
+               SELECT p.actor AS who, p.created_at AS at FROM feed f JOIN remote_posts p ON p.uri = f.post_uri
+                 WHERE f.actor_id = ?1 AND f.kind = 'direct'
+               UNION ALL SELECT recipient, created_at FROM messages WHERE actor_id = ?1)
+             GROUP BY who ORDER BY max(at) DESC",
+        )?;
+        let rows = q.query_map(params![me.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    })();
+    match rows {
+        Ok(rows) => axum::Json(rows.into_iter().map(|(who, at, count)| json!({ "with": person(&app, &who), "last_at": at, "count": count })).collect::<Vec<_>>())
+            .into_response(),
+        Err(e) => failure(e),
+    }
+}
+
+/// One conversation, oldest first.
+pub async fn conversation(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let me = signed_in!(app, headers);
+    let Some(with) = q.get("with") else { return api::error(StatusCode::UNPROCESSABLE_ENTITY, "Say who the conversation is with") };
+    let built: Result<Vec<Value>> = (|| {
+        let mut items: Vec<Value> = feed_rows(&app, me.id, "direct", 0, 500, Some(with))?
+            .into_iter()
+            .map(|row| {
+                let mut entity = post_entity(&app, row);
+                entity["mine"] = json!(false);
+                entity
+            })
+            .collect();
+        let db = app.db.lock().unwrap();
+        let mut sent = db.prepare("SELECT id, content, created_at FROM messages WHERE actor_id = ?1 AND recipient = ?2 ORDER BY created_at DESC LIMIT 500")?;
+        let mine = sent.query_map(params![me.id, with], |r| {
+            Ok(json!({ "id": r.get::<_, String>(0)?, "mine": true, "content": r.get::<_, String>(1)?, "created_at": r.get::<_, String>(2)?, "attachments": [] }))
+        })?;
+        for message in mine {
+            items.push(message?);
+        }
+        items.sort_by(|a, b| a["created_at"].as_str().cmp(&b["created_at"].as_str()));
+        Ok(items)
+    })();
+    match built {
+        Ok(items) => axum::Json(json!({ "with": person(&app, with), "items": items })).into_response(),
+        Err(e) => failure(e),
+    }
+}
+
+pub async fn send_message(State(app): State<Arc<App>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let me = signed_in!(app, headers);
+    match send_direct(&app, &me, &body_text(&body, "to"), &body_text(&body, "text")).await {
+        Ok(message) => axum::Json(message).into_response(),
+        Err(e) => refused(e),
+    }
+}
+
+/// Accounts whose handle or name starts like what was typed, for completing `@name` while
+/// writing: local accounts, then accounts this server has met, followed ones first.
+pub async fn handles(State(app): State<Arc<App>>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    let me = signed_in!(app, headers);
+    let typed: String = q.get("q").map(String::as_str).unwrap_or("").chars().filter(|c| c.is_alphanumeric() || "._-@ ".contains(*c)).take(60).collect();
+    let (name_part, domain_part) = typed.split_once('@').map(|(n, d)| (n.to_string(), d.to_string())).unwrap_or((typed.clone(), String::new()));
+    if name_part.is_empty() {
+        return axum::Json(json!([])).into_response();
+    }
+    let found: Result<Vec<String>> = (|| {
+        let db = app.db.lock().unwrap();
+        let like = |s: &str| format!("{}%", s.replace('_', "\\_"));
+        let mut uris: Vec<String> = Vec::new();
+        if domain_part.is_empty() || app.domain.starts_with(&domain_part.to_lowercase()) {
+            let mut q = db.prepare("SELECT username FROM actors WHERE username LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\' ORDER BY username LIMIT 4")?;
+            for name in q.query_map(params![like(&name_part)], |r| r.get::<_, String>(0))? {
+                uris.push(app.actor_uri(&name?));
+            }
+        }
+        let mut q = db.prepare(
+            "SELECT uri FROM remote_actors
+             WHERE username IS NOT NULL AND (username LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\' OR name LIKE ?2 ESCAPE '\\')
+               AND uri LIKE ?3 ESCAPE '\\'
+             ORDER BY (uri IN (SELECT uri FROM following WHERE actor_id = ?4)) DESC,
+                      (uri IN (SELECT uri FROM followers WHERE actor_id = ?4)) DESC, username
+             LIMIT 8",
+        )?;
+        let within = format!("https://{}%", domain_part.replace('_', "\\_"));
+        for uri in q.query_map(params![like(&name_part), format!("% {}", like(&name_part)), within, me.id], |r| r.get::<_, String>(0))? {
+            uris.push(uri?);
+        }
+        Ok(uris)
+    })();
+    match found {
+        Ok(uris) => axum::Json(uris.iter().take(8).map(|uri| person(&app, uri)).collect::<Vec<_>>()).into_response(),
+        Err(e) => failure(e),
+    }
+}
+
+/// A picture or video from another server, fetched by this one. Only addresses that a stored
+/// post or profile named are fetched, so this is not a way to make the server fetch anything.
+pub async fn proxy_media(State(app): State<Arc<App>>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let missing = || StatusCode::NOT_FOUND.into_response();
+    let Some(url) = q.get("u") else { return missing() };
+    let known = app.db.lock().unwrap().query_row("SELECT 1 FROM remote_media WHERE url = ?1", params![url], |_| Ok(())).optional().ok().flatten().is_some();
+    let Ok(target) = safe_url(url) else { return missing() };
+    if !known {
+        return missing();
+    }
+    let Ok(mut res) = app.http.get(target).send().await else { return StatusCode::BAD_GATEWAY.into_response() };
+    let mime = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_lowercase();
+    let allowed = (mime.starts_with("image/") && mime != "image/svg+xml") || mime.starts_with("video/") || mime.starts_with("audio/");
+    if !res.status().is_success() || !allowed {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match res.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= MAX_PROXIED => bytes.extend_from_slice(&chunk),
+            Ok(Some(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Ok(None) => break,
+            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        }
+    }
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, max-age=604800".to_string()),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_app;
+
+    const STAR: &str = "https://far.example/users/star";
+
+    fn know(app: &App, uri: &str, username: &str) {
+        app.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO remote_actors (uri, public_pem, inbox, url, fetched_at, username, name) VALUES (?1, '', 'https://far.example/inbox', ?1, ?2, ?3, 'Star')",
+                params![uri, unix(), username],
+            )
+            .unwrap();
+    }
+
+    fn note(id: &str, author: &str, to: Value, extra: Value) -> Value {
+        let mut object = json!({
+            "id": id, "type": "Note", "attributedTo": author, "published": "2026-12-27T10:00:00Z", "to": to, "cc": [format!("{author}/followers")],
+            "content": "<p>Hello <script>alert(1)</script><a href=\"https://far.example/x\" onclick=\"y()\">link</a></p>",
+            "attachment": [{ "type": "Document", "mediaType": "image/png", "url": "https://far.example/a.png", "name": "A cat" },
+                           { "type": "Document", "mediaType": "image/png", "url": "http://10.0.0.1/b.png" }],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            object[k] = v.clone();
+        }
+        json!({ "id": format!("{id}/activity"), "type": "Create", "actor": author, "object": object })
+    }
+
+    fn feed_of(app: &App, actor_id: i64, kind: &str) -> Vec<Value> {
+        feed_rows(app, actor_id, kind, 0, 50, None).unwrap().into_iter().map(|r| post_entity(app, r)).collect()
+    }
+
+    #[test]
+    fn followed_accounts_fill_the_feed_and_everything_else_stays_out() {
+        let (app, alice) = test_app();
+        know(&app, STAR, "star");
+        app.db.lock().unwrap().execute("INSERT INTO following (actor_id, uri, state, follow_id, created_at) VALUES (?1, ?2, 'pending', 'f1', '')", params![alice.id, STAR]).unwrap();
+
+        // The server's answer to our Follow.
+        on_activity(&app, STAR, "Accept", &json!({ "type": "Accept", "actor": STAR, "object": "f1" })).unwrap();
+        let state: String = app.db.lock().unwrap().query_row("SELECT state FROM following", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "accepted");
+
+        on_activity(&app, STAR, "Create", &note("https://far.example/p/1", STAR, json!([PUBLIC]), json!({}))).unwrap();
+        let feed = feed_of(&app, alice.id, "home");
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0]["content"], r#"<p>Hello <a href="https://far.example/x" rel="nofollow noopener noreferrer" target="_blank">link</a></p>"#);
+        assert_eq!(feed[0]["account"]["acct"], "star@far.example");
+        // Pictures come through this server, and only from public addresses.
+        assert_eq!(feed[0]["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(feed[0]["attachments"][0]["url"], "/proxy/media?u=https%3A%2F%2Ffar.example%2Fa.png");
+        assert_eq!(feed[0]["attachments"][0]["description"], "A cat");
+
+        // Not shown: a stranger's post, a reply to someone else, a post claiming another author,
+        // and a post kept on a different server than its author's.
+        let stranger = "https://far.example/users/nobody";
+        on_activity(&app, stranger, "Create", &note("https://far.example/p/2", stranger, json!([PUBLIC]), json!({}))).unwrap();
+        on_activity(&app, STAR, "Create", &note("https://far.example/p/3", STAR, json!([PUBLIC]), json!({ "inReplyTo": "https://else.example/p/9" }))).unwrap();
+        assert!(on_activity(&app, STAR, "Create", &note("https://far.example/p/4", stranger, json!([PUBLIC]), json!({}))).is_err());
+        assert!(on_activity(&app, STAR, "Create", &note("https://evil.example/p/5", STAR, json!([PUBLIC]), json!({}))).is_err());
+        // Shown: the author continuing their own thread.
+        on_activity(&app, STAR, "Create", &note("https://far.example/p/6", STAR, json!([PUBLIC]), json!({ "inReplyTo": "https://far.example/p/1" }))).unwrap();
+        assert_eq!(feed_of(&app, alice.id, "home").len(), 2);
+
+        // An edit replaces the text; only the author can delete.
+        let mut edit = note("https://far.example/p/1", STAR, json!([PUBLIC]), json!({ "content": "<p>Edited</p>" }));
+        edit["type"] = json!("Update");
+        on_activity(&app, STAR, "Update", &edit).unwrap();
+        assert_eq!(feed_of(&app, alice.id, "home")[1]["content"], "<p>Edited</p>");
+        on_activity(&app, stranger, "Delete", &json!({ "type": "Delete", "actor": stranger, "object": "https://far.example/p/1" })).unwrap();
+        assert_eq!(feed_of(&app, alice.id, "home").len(), 2);
+        on_activity(&app, STAR, "Delete", &json!({ "type": "Delete", "actor": STAR, "object": { "id": "https://far.example/p/1", "type": "Tombstone" } })).unwrap();
+        assert_eq!(feed_of(&app, alice.id, "home").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_messages_go_only_to_the_person_and_arrive_only_for_the_person() {
+        let (app, alice) = test_app();
+        know(&app, STAR, "star");
+        let alice_uri = app.actor_uri("alice");
+
+        // One arrives: addressed to alice alone, from someone she does not follow.
+        let mut incoming = note("https://far.example/p/7", STAR, json!([alice_uri]), json!({ "content": "<p>psst</p>" }));
+        incoming["object"]["cc"] = json!([]);
+        on_activity(&app, STAR, "Create", &incoming).unwrap();
+        assert_eq!(feed_of(&app, alice.id, "direct").len(), 1);
+        assert!(feed_of(&app, alice.id, "home").is_empty());
+
+        // One goes out, threaded under theirs.
+        let sent = send_direct(&app, &alice, STAR, "hello back").await.unwrap();
+        assert!(sent["content"].as_str().unwrap().contains("hello back"));
+        let (inbox, body): (String, String) = app.db.lock().unwrap().query_row("SELECT inbox, body FROM deliveries", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let activity: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(inbox, "https://far.example/inbox");
+        assert_eq!(activity["object"]["to"], json!([STAR]));
+        assert_eq!(activity["object"]["cc"], json!([]));
+        assert_eq!(activity["object"]["inReplyTo"], "https://far.example/p/7");
+        assert_eq!(activity["object"]["tag"][0]["name"], "@star@far.example");
+        assert!(!body.contains(PUBLIC) && !body.contains("/followers"));
+        // It is not a post: nothing public shows or counts it.
+        assert!(app.posts_where("1 = 1", []).unwrap().is_empty());
+        let id = sent["id"].as_str().unwrap();
+        assert!(app.post(id).unwrap().is_none());
+
+        assert!(send_direct(&app, &alice, STAR, " ").await.is_err());
+        assert!(send_direct(&app, &alice, "alice@mini.test", "hi").await.is_err());
+    }
+}
