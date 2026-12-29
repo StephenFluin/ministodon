@@ -721,6 +721,39 @@ fn stored_post(app: &App, uri: &str) -> Result<Value> {
     Ok(post_entity(app, row))
 }
 
+fn remote_parent(app: &App, id: &str) -> Option<String> {
+    app.post(id).ok().flatten().and_then(|p| p.in_reply_to).filter(|uri| app.local_post_id(uri).is_none())
+}
+
+/// The post on another server that a local post replies to: `{uri, post}`, or null when
+/// there is none. The post itself is only given to a signed-in account, and is fetched if
+/// it is not already stored; everyone else gets just its address.
+pub async fn parent(State(app): State<Arc<App>>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    let Some(uri) = remote_parent(&app, &id) else {
+        return axum::Json(Value::Null).into_response();
+    };
+    let mut post = Value::Null;
+    if let Ok(me) = api::authenticate(&app, &headers) {
+        let mut stored = stored_post(&app, &uri).ok();
+        if stored.is_none() {
+            if let Ok(doc) = app.signed_get(&uri).await {
+                if let Ok((kind, found)) = looked_up(&app, &uri, &doc) {
+                    if kind == "post" {
+                        if let Some(author) = strings(&doc["attributedTo"]).first() {
+                            let _ = app.remote_actor(author, false).await;
+                        }
+                        stored = stored_post(&app, &found).ok();
+                    }
+                }
+            }
+        }
+        if let Some(found) = stored {
+            post = with_reactions(&app, me.id, found);
+        }
+    }
+    axum::Json(json!({ "uri": uri, "post": post })).into_response()
+}
+
 /// Opens a post or an account by its address, as other sites link to it with `?uri=`.
 /// Answers `{kind: "post", post}`, `{kind: "account", account, following}` or, for something
 /// on this server, `{kind: "local", path}`.
@@ -1080,6 +1113,20 @@ mod tests {
         assert_eq!(feed_of(&app, alice.id, "home").len(), 2);
         on_activity(&app, STAR, "Delete", &json!({ "type": "Delete", "actor": STAR, "object": { "id": "https://far.example/p/1", "type": "Tombstone" } })).unwrap();
         assert_eq!(feed_of(&app, alice.id, "home").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_reply_to_another_server_has_a_remote_parent() {
+        let (app, alice) = test_app();
+        know(&app, STAR, "star");
+        let theirs = "https://far.example/p/30";
+        let first = app.publish(&alice, crate::NewPost { text: "hello".into(), ..Default::default() }).await.unwrap();
+        let own = app.publish(&alice, crate::NewPost { text: "more".into(), in_reply_to_id: Some(first.0.id.clone()), ..Default::default() }).await.unwrap();
+        let reply = crate::NewPost { text: "hi".into(), reply_to_remote: Some((theirs.into(), STAR.into(), "star@far.example".into(), STAR.into())), ..Default::default() };
+        let reply = app.publish(&alice, reply).await.unwrap();
+        assert_eq!(remote_parent(&app, &reply.0.id).as_deref(), Some(theirs));
+        assert_eq!(remote_parent(&app, &first.0.id), None);
+        assert_eq!(remote_parent(&app, &own.0.id), None, "a thread of your own posts has no remote parent");
     }
 
     #[test]

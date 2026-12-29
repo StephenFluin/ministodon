@@ -294,6 +294,10 @@ export class Api {
   status(id: string): Promise<Status> {
     return this.call(`/api/v1/statuses/${id}`);
   }
+  /** The post on another server that a post here replies to, if any. */
+  parent(id: string): Promise<{ uri: string; post: RemotePost | null } | null> {
+    return this.call(`/api/ministodon/parent/${id}`);
+  }
   context(id: string): Promise<{ ancestors: Status[]; descendants: Status[] }> {
     return this.call(`/api/v1/statuses/${id}/context`);
   }

@@ -1347,6 +1347,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/messages", post(reading::send_message))
         .route("/api/ministodon/handles", get(reading::handles))
         .route("/api/ministodon/lookup", get(reading::lookup))
+        .route("/api/ministodon/parent/{id}", get(reading::parent))
         .route("/api/ministodon/react", post(reading::react_to))
         .route("/api/ministodon/dead_followers", get(reading::dead_followers).post(reading::remove_dead_followers))
         .route("/api/ministodon/reply", post(reading::reply_to))
