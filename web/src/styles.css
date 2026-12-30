@@ -102,3 +102,4 @@ dl.fields dd { margin: 0; overflow-wrap: anywhere; }
 .actions button.link:hover { text-decoration: underline; }
 .actions button.link.on { font-weight: 700; }
 .actions + form, .actions + .error + form { margin-top: 0.5rem; }
+.dropping { outline: 2px dashed var(--accent); outline-offset: 0.5rem; border-radius: 0.5rem; }

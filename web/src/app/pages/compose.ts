@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Api } from '../api';
+import { DropFiles, MEDIA_TYPES } from '../drop-files';
 import { HandleComplete } from '../handle-complete';
 
 interface Picked {
@@ -13,19 +14,19 @@ const LIMIT = 500;
 
 /** Write a post with images or a poll, as the active account. */
 @Component({
-  imports: [HandleComplete],
+  imports: [HandleComplete, DropFiles],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     @if (api.me()) {
       <h1>{{ replyTo ? 'Add to thread' : 'New post' }}</h1>
-      <form (submit)="$event.preventDefault(); send()">
+      <form (appDropFiles)="add($event)" (submit)="$event.preventDefault(); send()">
         <label for="text">Post</label>
         <textarea id="text" rows="6" appHandles [value]="text()" (input)="text.set($any($event.target).value)" [attr.aria-describedby]="'count'"></textarea>
         <p id="count" class="small" [class.error]="left() < 0" [class.muted]="left() >= 0">{{ left() }} characters left</p>
 
         @if (!pollOn()) {
           <label for="images">Images (up to 4)</label>
-          <input id="images" type="file" accept="image/jpeg,image/png,image/gif,image/webp,image/avif,video/mp4" multiple (change)="pick($event)" />
+          <input id="images" type="file" [accept]="mediaTypes" multiple (change)="pick($event)" />
           @for (p of images(); track p.preview; let i = $index) {
             <div class="picked">
               <img [src]="p.preview" alt="" />
@@ -69,6 +70,7 @@ const LIMIT = 500;
 })
 export class ComposePage {
   protected readonly api = inject(Api);
+  protected readonly mediaTypes = MEDIA_TYPES;
   private readonly router = inject(Router);
   protected readonly replyTo: string | undefined = inject(ActivatedRoute).snapshot.queryParamMap.get('reply') ?? undefined;
 
@@ -96,15 +98,27 @@ export class ComposePage {
 
   protected pick(event: Event): void {
     const input = event.target as HTMLInputElement;
-    const room = 4 - this.images().length;
-    const added = [...(input.files ?? [])].slice(0, room).map((file) => ({ file, preview: URL.createObjectURL(file), alt: '' }));
-    this.images.update((have) => [...have, ...added]);
+    this.add([...(input.files ?? [])]);
     input.value = '';
+  }
+  protected add(files: File[]): void {
+    this.error.set('');
+    if (this.pollOn()) {
+      this.error.set('A post can have images or a poll, not both.');
+      return;
+    }
+    const usable = files.filter((file) => MEDIA_TYPES.split(',').includes(file.type));
+    const room = 4 - this.images().length;
+    if (usable.length < files.length) this.error.set('Only JPEG, PNG, GIF, WebP and AVIF images and MP4 videos can be attached.');
+    else if (usable.length > room) this.error.set('A post can have up to 4 images.');
+    const added = usable.slice(0, room).map((file) => ({ file, preview: URL.createObjectURL(file), alt: '' }));
+    this.images.update((have) => [...have, ...added]);
   }
   protected setAlt(i: number, alt: string): void {
     this.images.update((list) => list.map((p, n) => (n === i ? { ...p, alt } : p)));
   }
   protected remove(i: number): void {
+    this.error.set('');
     URL.revokeObjectURL(this.images()[i].preview);
     this.images.update((list) => list.filter((_, n) => n !== i));
   }

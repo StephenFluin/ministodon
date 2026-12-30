@@ -2,12 +2,13 @@ import { DatePipe } from '@angular/common';
 import { ChangeDetectionStrategy, Component, effect, inject, input, signal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { Api, RemotePost } from './api';
+import { DropFiles, MEDIA_TYPES } from './drop-files';
 import { HandleComplete } from './handle-complete';
 
 /** A post from another server, with reply, boost and like for the signed-in account. */
 @Component({
   selector: 'app-remote-post',
-  imports: [DatePipe, RouterLink, HandleComplete],
+  imports: [DatePipe, RouterLink, HandleComplete, DropFiles],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <article class="card">
@@ -62,11 +63,11 @@ import { HandleComplete } from './handle-complete';
           <p class="error" role="alert">{{ error() }}</p>
         }
         @if (replying()) {
-          <form (submit)="$event.preventDefault(); send(box)">
+          <form (appDropFiles)="add($event)" (submit)="$event.preventDefault(); send(box)">
             <label [for]="'reply-' + post().id">Reply to {{ post().account.name }}</label>
             <textarea [id]="'reply-' + post().id" #box rows="3" maxlength="5000" appHandles></textarea>
             <label [for]="'reply-images-' + post().id">Images (up to 4)</label>
-            <input [id]="'reply-images-' + post().id" type="file" accept="image/jpeg,image/png,image/gif,image/webp,image/avif,video/mp4" multiple (change)="pick($event)" />
+            <input [id]="'reply-images-' + post().id" type="file" [accept]="mediaTypes" multiple (change)="pick($event)" />
             @for (p of images(); track p.preview; let i = $index) {
               <div class="picked">
                 <img [src]="p.preview" alt="" />
@@ -87,6 +88,7 @@ import { HandleComplete } from './handle-complete';
 export class RemotePostCard {
   readonly post = input.required<RemotePost>();
   protected readonly api = inject(Api);
+  protected readonly mediaTypes = MEDIA_TYPES;
   protected readonly shown = signal(false);
   protected readonly liked = signal(false);
   protected readonly boosted = signal(false);
@@ -98,15 +100,23 @@ export class RemotePostCard {
 
   protected pick(event: Event): void {
     const input = event.target as HTMLInputElement;
-    const room = 4 - this.images().length;
-    const added = [...(input.files ?? [])].slice(0, room).map((file) => ({ file, preview: URL.createObjectURL(file), alt: '' }));
-    this.images.update((have) => [...have, ...added]);
+    this.add([...(input.files ?? [])]);
     input.value = '';
+  }
+  protected add(files: File[]): void {
+    this.error.set('');
+    const usable = files.filter((file) => MEDIA_TYPES.split(',').includes(file.type));
+    const room = 4 - this.images().length;
+    if (usable.length < files.length) this.error.set('Only JPEG, PNG, GIF, WebP and AVIF images and MP4 videos can be attached.');
+    else if (usable.length > room) this.error.set('A post can have up to 4 images.');
+    const added = usable.slice(0, room).map((file) => ({ file, preview: URL.createObjectURL(file), alt: '' }));
+    this.images.update((have) => [...have, ...added]);
   }
   protected setAlt(i: number, alt: string): void {
     this.images.update((list) => list.map((p, n) => (n === i ? { ...p, alt } : p)));
   }
   protected remove(i: number): void {
+    this.error.set('');
     URL.revokeObjectURL(this.images()[i].preview);
     this.images.update((list) => list.filter((_, n) => n !== i));
   }
