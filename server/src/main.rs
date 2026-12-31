@@ -7,6 +7,7 @@
 mod admin;
 mod api;
 mod import;
+mod interact;
 mod notices;
 mod notify;
 mod reading;
@@ -1386,6 +1387,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/messages", post(reading::send_message))
         .route("/api/ministodon/handles", get(reading::handles))
         .route("/api/ministodon/lookup", get(reading::lookup))
+        .route("/api/ministodon/interact", get(interact::interact))
         .route("/api/ministodon/thread", get(thread::thread))
         .route("/api/ministodon/notices", get(notices::list))
         .route("/api/ministodon/notices/unread", get(notices::unread))

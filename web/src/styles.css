@@ -111,3 +111,9 @@ dl.fields dd { margin: 0; overflow-wrap: anywhere; }
 .notice .faces { display: flex; gap: 0.3rem; margin-bottom: 0.4rem; }
 .notice .card { margin: 0.25rem 0 0; }
 .excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--muted); text-decoration: none; }
+.profile-head button { margin-left: auto; flex: none; }
+dialog { width: min(26rem, calc(100vw - 2rem)); padding: 0; border: 1px solid var(--line); border-radius: 0.75rem; background: var(--bg); color: var(--text); }
+dialog::backdrop { background: rgb(0 0 0 / 0.45); }
+dialog form { padding: 1.25rem; }
+dialog h2, dialog p { margin: 0; overflow-wrap: anywhere; }
+.choices { display: flex; justify-content: flex-end; gap: 0.75rem; margin-top: 0.5rem; }

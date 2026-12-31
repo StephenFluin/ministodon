@@ -1,10 +1,11 @@
 import { ChangeDetectionStrategy, Component, computed, DestroyRef, effect, ElementRef, inject, signal, viewChild } from '@angular/core';
 import { Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { Api } from './api';
+import { InteractBox } from './interact';
 
 @Component({
   selector: 'app-root',
-  imports: [RouterOutlet, RouterLink, RouterLinkActive],
+  imports: [RouterOutlet, RouterLink, RouterLinkActive, InteractBox],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { '(document:click)': 'outside($event)', '(document:keydown.escape)': 'close(true)', '(document:visibilitychange)': 'check()' },
   template: `
@@ -49,6 +50,7 @@ import { Api } from './api';
       </nav>
     </header>
     <main><router-outlet /></main>
+    <app-interact />
     <footer class="site">
       Runs <a href="https://github.com/StephenFluin/ministodon" rel="noopener">Ministodon</a>, free software under the AGPL.
     </footer>

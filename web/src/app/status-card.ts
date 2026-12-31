@@ -1,13 +1,14 @@
 import { DatePipe } from '@angular/common';
-import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, input } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { Status } from './api';
+import { Api, Status } from './api';
+import { VisitorActions } from './interact';
 import { mediaSrc } from './media';
 
 /** One post: text, images, poll results, and the counts other servers have sent back. */
 @Component({
   selector: 'app-status-card',
-  imports: [RouterLink, DatePipe],
+  imports: [RouterLink, DatePipe, VisitorActions],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <article class="card" [class.focus]="focused()">
@@ -54,10 +55,14 @@ import { mediaSrc } from './media';
         <span>{{ status().reblogs_count }} {{ status().reblogs_count === 1 ? 'boost' : 'boosts' }}</span>
         <span>{{ status().favourites_count }} {{ status().favourites_count === 1 ? 'like' : 'likes' }}</span>
       </footer>
+      @if (!api.me()) {
+        <app-visitor-actions [uri]="status().uri" [name]="status().account.display_name" />
+      }
     </article>
   `,
 })
 export class StatusCard {
+  protected readonly api = inject(Api);
   protected readonly src = mediaSrc;
   readonly status = input.required<Status>();
   /** The post this page is about, as opposed to the rest of its thread. */

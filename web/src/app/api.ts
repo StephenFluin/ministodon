@@ -12,6 +12,8 @@ export class ApiError extends Error {
 export interface Account {
   id: string;
   username: string;
+  /** The address other servers know the account by. */
+  uri: string;
   acct: string;
   display_name: string;
   url: string;
@@ -382,6 +384,11 @@ export class Api {
   /** Opens a post or an account on another server by its address. */
   open(uri: string): Promise<Lookup> {
     return this.call('/api/ministodon/lookup?uri=' + encodeURIComponent(uri));
+  }
+
+  /** Where on a visitor's own server a post or an account opens: `{uri}` stands for its address. */
+  interactionPage(server: string): Promise<{ server: string; template: string }> {
+    return this.call('/api/ministodon/interact?server=' + encodeURIComponent(server));
   }
 
   /** Likes or boosts a post from another server, or takes that back. */

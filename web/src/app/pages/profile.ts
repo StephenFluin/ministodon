@@ -1,6 +1,7 @@
 import { ChangeDetectionStrategy, Component, effect, inject, input, signal } from '@angular/core';
 import { Account, Api, Status } from '../api';
 import { StatusCard } from '../status-card';
+import { Interact } from '../interact';
 import { mediaSrc } from '../media';
 
 @Component({
@@ -21,6 +22,9 @@ import { mediaSrc } from '../media';
           {{ a.display_name }}
           <small class="muted">&#64;{{ a.username }}&#64;{{ domain(a) }}</small>
         </h1>
+        @if (!api.me()) {
+          <button type="button" class="primary" aria-haspopup="dialog" (click)="interact.wanted.set({ kind: 'follow', uri: a.uri, name: a.display_name })">Follow</button>
+        }
       </div>
       @if (a.note) {
         <div class="content" [innerHTML]="a.note"></div>
@@ -49,7 +53,8 @@ import { mediaSrc } from '../media';
 })
 export class ProfilePage {
   protected readonly src = mediaSrc;
-  private readonly api = inject(Api);
+  protected readonly api = inject(Api);
+  protected readonly interact = inject(Interact);
   protected readonly host = location.host;
   /** The account's own domain, which is what its handle uses wherever the page is opened from. */
   protected domain(a: Account): string {

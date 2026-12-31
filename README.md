@@ -45,6 +45,7 @@ Mastodon apps) or [Mastodon](https://joinmastodon.org/) itself.
 - **Web app.** Profile and post pages, whole conversations across servers, notifications, and a compose page. Sign in with a username
   and password, or with Google. One browser can be signed in to several accounts and switch
   between them. An admin page covers accounts, sign-in, tokens, followers and deliveries.
+  Visitors without an account here can follow, reply, boost and like through their own server.
   Pages carry title and link-preview tags without server-side rendering.
 - **API.** The part of Mastodon's API a posting tool needs: `verify_credentials`, media
   upload, create and read statuses (with `in_reply_to_id`, `media_ids`, `poll`), account

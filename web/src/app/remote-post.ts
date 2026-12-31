@@ -4,11 +4,12 @@ import { RouterLink } from '@angular/router';
 import { Api, RemotePost } from './api';
 import { DropFiles, MEDIA_TYPES } from './drop-files';
 import { HandleComplete } from './handle-complete';
+import { VisitorActions } from './interact';
 
 /** A post from another server, with reply, boost and like for the signed-in account. */
 @Component({
   selector: 'app-remote-post',
-  imports: [DatePipe, RouterLink, HandleComplete, DropFiles],
+  imports: [DatePipe, RouterLink, HandleComplete, DropFiles, VisitorActions],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <article class="card" [class.focus]="focused()">
@@ -87,6 +88,8 @@ import { HandleComplete } from './handle-complete';
             <button type="submit" class="primary" [disabled]="busy()">{{ busy() ? 'Sending…' : 'Reply' }}</button>
           </form>
         }
+      } @else {
+        <app-visitor-actions [uri]="post().uri" [name]="post().account.name" />
       }
     </article>
   `,
