@@ -147,6 +147,19 @@ export type Lookup =
 
 export type ThreadItem = { kind: 'local'; status: Status } | { kind: 'remote'; post: RemotePost } | { kind: 'link'; uri: string };
 
+/** Something that happened to the active account. */
+export interface Notice {
+  id: number;
+  kind: 'reply' | 'mention' | 'like' | 'boost' | 'follow';
+  at: string;
+  who: Person;
+  /** The account's own post it is about. */
+  yours: Status | null;
+  /** The reply or mention: from another server, or from an account on this one. */
+  post?: RemotePost;
+  status?: Status | null;
+}
+
 /** The conversation around a post, each list in reading order. */
 export interface Thread {
   above: ThreadItem[];
@@ -204,6 +217,8 @@ export class Api {
   private readonly active = computed(() => this.sessions().find((s) => s.account.id === this.activeId()) ?? this.sessions()[0] ?? null);
   /** The account requests are made as, or null when nobody is signed in. */
   readonly me = computed(() => this.active()?.account ?? null);
+  /** How many notifications the active account has not seen. */
+  readonly unread = signal(0);
 
   constructor() {
     // Drop sign-ins the server no longer accepts (signed out elsewhere, or lapsed), and
@@ -321,6 +336,17 @@ export class Api {
 
   feed(olderThan?: string): Promise<{ items: RemotePost[]; next: string | null }> {
     return this.call('/api/ministodon/feed' + (olderThan ? `?max_id=${olderThan}` : ''));
+  }
+  notices(olderThan?: string): Promise<{ items: Notice[]; next: string | null; seen: number; latest: number }> {
+    return this.call('/api/ministodon/notices' + (olderThan ? `?max_id=${olderThan}` : ''));
+  }
+  async seen(id: number): Promise<void> {
+    await this.call('/api/ministodon/notices/seen', this.json({ id }));
+  }
+  async checkUnread(): Promise<void> {
+    const who = this.me()?.id;
+    const count = who ? (await this.call<{ count: number }>('/api/ministodon/notices/unread')).count : 0;
+    if (this.me()?.id === who) this.unread.set(count);
   }
   following(): Promise<Person[]> {
     return this.call('/api/ministodon/following');

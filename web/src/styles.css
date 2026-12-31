@@ -71,7 +71,7 @@ code.secret { display: block; padding: 0.5rem; overflow-wrap: anywhere; user-sel
 dl.fields { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 1rem; margin: 0.75rem 0; }
 dl.fields dt { color: var(--muted); }
 dl.fields dd { margin: 0; overflow-wrap: anywhere; }
-.top { flex-wrap: wrap; }
+.top { flex-wrap: wrap; max-width: 48rem; }
 .top nav { flex-wrap: wrap; }
 .top nav > a:not(.button) { text-decoration: none; }
 .top nav > a.current { font-weight: 700; color: var(--text); }
@@ -103,3 +103,11 @@ dl.fields dd { margin: 0; overflow-wrap: anywhere; }
 .actions button.link.on { font-weight: 700; }
 .actions + form, .actions + .error + form { margin-top: 0.5rem; }
 .dropping { outline: 2px dashed var(--accent); outline-offset: 0.5rem; border-radius: 0.5rem; }
+.badge { background: var(--accent); color: var(--bg); border-radius: 1rem; padding: 0.05rem 0.45rem; font-size: 0.75rem; font-weight: 700; }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.notice { margin: 1rem 0; }
+.notice > p { margin: 0 0 0.25rem; overflow-wrap: anywhere; }
+.notice.unread { border-left: 3px solid var(--accent); padding-left: 0.75rem; }
+.notice .faces { display: flex; gap: 0.3rem; margin-bottom: 0.4rem; }
+.notice .card { margin: 0.25rem 0 0; }
+.excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--muted); text-decoration: none; }

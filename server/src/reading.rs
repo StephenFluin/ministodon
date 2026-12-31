@@ -114,13 +114,13 @@ fn local_followers(app: &App, uri: &str) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
-fn is_public(recipients: &[String]) -> bool {
+pub fn is_public(recipients: &[String]) -> bool {
     recipients.iter().any(|r| r == PUBLIC || r == "as:Public" || r == "Public")
 }
 
 /// Stores a post from another server, cleaned. Returns its address and when it was written.
 /// The post must be by `author`, on the author's own server.
-fn store_note(app: &App, object: &Value, author: &str) -> Result<(String, String)> {
+pub fn store_note(app: &App, object: &Value, author: &str) -> Result<(String, String)> {
     let uri = object["id"].as_str().context("post has no id")?;
     let kind = object["type"].as_str().unwrap_or("");
     if !["Note", "Question", "Article", "Page", "Video", "Audio", "Event"].contains(&kind) {
@@ -357,7 +357,7 @@ pub async fn on_boost(app: &App, booster: &str, post_uri: &str, at: &str) -> Res
     if followers.is_empty() || app.local_post_id(post_uri).is_some() {
         return Ok(());
     }
-    let known = app.db.lock().unwrap().query_row("SELECT 1 FROM remote_posts WHERE uri = ?1", params![post_uri], |_| Ok(())).optional()?.is_some();
+    let known = app.db.lock().unwrap().query_row("SELECT 1 FROM remote_posts WHERE uri = ?1 AND public = 1", params![post_uri], |_| Ok(())).optional()?.is_some();
     if !known {
         let doc = app.signed_get(post_uri).await?;
         if doc["id"].as_str() != Some(post_uri) {
@@ -608,7 +608,8 @@ pub fn prune(app: &App) -> Result<()> {
     db.execute(
         "DELETE FROM remote_posts WHERE fetched_at < ?1 AND uri NOT IN (SELECT post_uri FROM feed)
          AND uri NOT IN (SELECT in_reply_to FROM posts WHERE in_reply_to IS NOT NULL)
-         AND uri NOT IN (SELECT ref FROM interactions WHERE kind = 'reply')",
+         AND uri NOT IN (SELECT ref FROM interactions WHERE kind = 'reply')
+         AND uri NOT IN (SELECT uri FROM notices)",
         params![unix() - 86_400],
     )?;
     db.execute("DELETE FROM received WHERE received_at < ?1", params![crate::iso(unix() - 7 * 86_400)])?;
@@ -730,7 +731,7 @@ pub fn looked_up(app: &App, asked: &str, doc: &Value) -> Result<(String, String)
     Ok(("post".into(), id.to_string()))
 }
 
-fn stored_post(app: &App, uri: &str) -> Result<Value> {
+pub fn stored_post(app: &App, uri: &str) -> Result<Value> {
     let row: Row = app.db.lock().unwrap().query_row(
         "SELECT 0, uri, '', actor, content, summary, coalesce(url, uri), created_at, in_reply_to, attachments FROM remote_posts WHERE uri = ?1",
         params![uri],

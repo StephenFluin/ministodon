@@ -7,6 +7,7 @@
 mod admin;
 mod api;
 mod import;
+mod notices;
 mod notify;
 mod reading;
 mod thread;
@@ -137,6 +138,12 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE remote_posts ADD COLUMN public INTEGER NOT NULL DEFAULT 0;
      CREATE INDEX remote_posts_by_parent ON remote_posts (in_reply_to);
      CREATE INDEX posts_by_parent ON posts (in_reply_to);",
+    // Notifications, and the last one each account has seen. Ids are never used again, so a
+    // new one is always after the last seen.
+    "CREATE TABLE notices (
+       id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL, kind TEXT NOT NULL, who TEXT NOT NULL,
+       post_id TEXT NOT NULL, uri TEXT NOT NULL, at TEXT NOT NULL, UNIQUE (actor_id, kind, who, post_id, uri));
+     ALTER TABLE actors ADD COLUMN notices_seen INTEGER NOT NULL DEFAULT 0;",
 ];
 
 struct App {
@@ -262,6 +269,7 @@ impl App {
         let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(10))?;
         db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         migrate(&db)?;
         let http = reqwest::Client::builder()
             .user_agent(concat!("ministodon/", env!("CARGO_PKG_VERSION")))
@@ -274,6 +282,12 @@ impl App {
         let mail = setting("MINISTODON_RESEND_KEY").map(|key| (key, setting("MINISTODON_MAIL_FROM").unwrap_or_else(|| format!("Ministodon <ministodon@{domain}>"))));
         let app = Arc::new(App { domain, media_dir, web_dir, db: Mutex::new(db), http, sign_in_failures: Mutex::default(), google, pending: Mutex::default(), paths: Default::default(), mail });
         app.reload_paths()?;
+        // The database is from before notifications were recorded.
+        if (1..12).contains(&version) {
+            if let Err(e) = notices::backfill(&app) {
+                eprintln!("could not fill in earlier notifications: {e:#}");
+            }
+        }
         Ok(app)
     }
 
@@ -673,6 +687,9 @@ impl App {
         }
         let post = self.post(&id)?.context("post vanished after saving")?;
         let servers = self.fan_out(&post, &self.activity_json("Create", &post)?)?;
+        if let Err(e) = notices::written(self, actor, &post) {
+            eprintln!("could not record a notification: {e:#}");
+        }
         Ok((post, servers))
     }
 
@@ -1116,6 +1133,7 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
         "Follow" => {
             let Some(local) = local_actor(object_id) else { return Ok(()) };
             app.add_follower(local.id, remote)?;
+            notices::add(app, local.id, "follow", &remote.uri, "", "", &now())?;
             let me = app.actor_uri(&local.username);
             let accept = json!({
                 "@context": AP_CONTEXT,
@@ -1135,6 +1153,7 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
                             "DELETE FROM followers WHERE actor_id = ?1 AND uri = ?2",
                             params![local.id, remote.uri],
                         )?;
+                        notices::undo(app, local.id, "follow", &remote.uri, "")?;
                     }
                 }
                 Some(undone @ ("Like" | "Announce")) => {
@@ -1144,6 +1163,9 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
                             "DELETE FROM interactions WHERE post_id = ?1 AND actor = ?2 AND kind = ?3",
                             params![post_id, remote.uri, kind],
                         )?;
+                        if let Some(post) = app.post(&post_id)? {
+                            notices::undo(app, post.actor_id, kind, &remote.uri, &post_id)?;
+                        }
                     }
                 }
                 _ => {}
@@ -1152,7 +1174,9 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
         }
         "Like" | "Announce" => {
             if let Some(post_id) = app.local_post_id(object_id) {
-                return interact(&post_id, if kind == "Like" { "like" } else { "boost" }, "");
+                let kind = if kind == "Like" { "like" } else { "boost" };
+                interact(&post_id, kind, "")?;
+                return notices::reaction(app, &post_id, kind, &remote.uri);
             }
         }
         "Delete" => {
@@ -1160,8 +1184,10 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
             if object_id == remote.uri {
                 db.execute("DELETE FROM followers WHERE uri = ?1", params![remote.uri])?;
                 db.execute("DELETE FROM interactions WHERE actor = ?1", params![remote.uri])?;
+                db.execute("DELETE FROM notices WHERE who = ?1", params![remote.uri])?;
             } else {
                 db.execute("DELETE FROM interactions WHERE actor = ?1 AND kind = 'reply' AND ref = ?2", params![remote.uri, object_id])?;
+                db.execute("DELETE FROM notices WHERE who = ?1 AND uri = ?2 AND uri != ''", params![remote.uri, object_id])?;
             }
             return Ok(());
         }
@@ -1192,6 +1218,9 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
                         }
                     }
                 }
+            }
+            if let Err(e) = notices::arrived(app, &remote.uri, activity, &now()) {
+                eprintln!("could not record a notification: {e:#}");
             }
         }
         _ => {}
@@ -1354,6 +1383,9 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/handles", get(reading::handles))
         .route("/api/ministodon/lookup", get(reading::lookup))
         .route("/api/ministodon/thread", get(thread::thread))
+        .route("/api/ministodon/notices", get(notices::list))
+        .route("/api/ministodon/notices/unread", get(notices::unread))
+        .route("/api/ministodon/notices/seen", post(notices::seen))
         .route("/api/ministodon/react", post(reading::react_to))
         .route("/api/ministodon/dead_followers", get(reading::dead_followers).post(reading::remove_dead_followers))
         .route("/api/ministodon/reply", post(reading::reply_to))

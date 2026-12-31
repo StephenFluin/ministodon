@@ -21,8 +21,8 @@ event, you mostly post, and you would rather not run Postgres, Redis and a job q
 It does not fit yet if you want to:
 
 - **Do everything from the feed.** You can follow accounts, read their posts and boosts,
-  like, boost and reply to them, and exchange direct messages. You cannot yet see
-  notifications or search. Your boosts go to your followers but are
+  like, boost and reply to them, and exchange direct messages. You cannot yet
+  search. Your boosts go to your followers but are
   not listed on your profile here.
 - **Use a phone app.** Mastodon apps need OAuth sign-in, which is not built. You post from
   the built-in web page or over the API.
@@ -42,7 +42,7 @@ Mastodon apps) or [Mastodon](https://joinmastodon.org/) itself.
 - **Posts.** Links, hashtags and mentions. Up to four images (JPEG, PNG, GIF, WebP, AVIF) or
   an MP4, with descriptions, 16 MB each. Threads. Polls, with votes tallied and pushed to
   followers. Like, boost and reply counts.
-- **Web app.** Profile and post pages, whole conversations across servers, and a compose page. Sign in with a username
+- **Web app.** Profile and post pages, whole conversations across servers, notifications, and a compose page. Sign in with a username
   and password, or with Google. One browser can be signed in to several accounts and switch
   between them. An admin page covers accounts, sign-in, tokens, followers and deliveries.
   Pages carry title and link-preview tags without server-side rendering.

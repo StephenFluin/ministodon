@@ -23,6 +23,7 @@ export const routes: Routes = [
   { path: 'account', title: 'Account', loadComponent: () => import('./pages/account').then((m) => m.AccountPage) },
   { path: 'admin', title: 'Admin', loadComponent: () => import('./pages/admin').then((m) => m.AdminPage) },
   { path: 'following', title: 'Following', loadComponent: () => import('./pages/following').then((m) => m.FollowingPage) },
+  { path: 'notifications', title: 'Notifications', loadComponent: () => import('./pages/notifications').then((m) => m.NotificationsPage) },
   { path: 'messages', title: 'Messages', loadComponent: () => import('./pages/messages').then((m) => m.MessagesPage) },
   { path: 'messages/with', title: 'Messages', loadComponent: () => import('./pages/conversation').then((m) => m.ConversationPage) },
   { path: 'compose', title: 'New post', loadComponent: () => import('./pages/compose').then((m) => m.ComposePage) },
