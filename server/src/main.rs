@@ -9,6 +9,7 @@ mod api;
 mod import;
 mod notify;
 mod reading;
+mod thread;
 mod sig;
 mod text;
 
@@ -131,6 +132,11 @@ const MIGRATIONS: &[&str] = &[
     // Whether each other server answers: since when deliveries to it fail without a break,
     // and when it last took a delivery or sent us anything.
     "CREATE TABLE servers (host TEXT PRIMARY KEY, failing_since INTEGER, last_ok INTEGER, last_heard INTEGER);",
+    // Which stored posts anyone may see, so threads can show them. Posts stored before this
+    // count as not public until they are fetched again.
+    "ALTER TABLE remote_posts ADD COLUMN public INTEGER NOT NULL DEFAULT 0;
+     CREATE INDEX remote_posts_by_parent ON remote_posts (in_reply_to);
+     CREATE INDEX posts_by_parent ON posts (in_reply_to);",
 ];
 
 struct App {
@@ -1223,7 +1229,7 @@ fn queue_poll_updates(app: &App) -> Result<()> {
 }
 
 /// Sends queued activities, retrying failures with a growing delay (1 min, 2, 4 ... up to
-/// about 8.5 hours in total) before giving up on that delivery.
+/// 12 hours apart, about 4 days in total) before giving up on that delivery.
 async fn delivery_worker(app: Arc<App>) {
     // For rehearsing a migration beside the live server: everything works and is queued, but
     // nothing is sent, so other servers never hear from the copy.
@@ -1347,7 +1353,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/messages", post(reading::send_message))
         .route("/api/ministodon/handles", get(reading::handles))
         .route("/api/ministodon/lookup", get(reading::lookup))
-        .route("/api/ministodon/parent/{id}", get(reading::parent))
+        .route("/api/ministodon/thread", get(thread::thread))
         .route("/api/ministodon/react", post(reading::react_to))
         .route("/api/ministodon/dead_followers", get(reading::dead_followers).post(reading::remove_dead_followers))
         .route("/api/ministodon/reply", post(reading::reply_to))

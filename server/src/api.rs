@@ -115,7 +115,7 @@ fn media_entity(app: &App, id: &str, file: &str, mime: &str, description: &str) 
     json!({ "id": id, "type": kind, "url": url, "preview_url": url, "remote_url": null, "meta": {}, "description": description, "blurhash": null })
 }
 
-fn status_entity(app: &App, p: &Post) -> Result<Value> {
+pub fn status_entity(app: &App, p: &Post) -> Result<Value> {
     let author = app.actor_where("id = ?1", params![p.actor_id])?.ok_or_else(|| anyhow::anyhow!("post without an author"))?;
     let (likes, boosts, replies) = counts(app, &p.id)?;
     let media: Vec<Value> =

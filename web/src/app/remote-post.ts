@@ -11,7 +11,7 @@ import { HandleComplete } from './handle-complete';
   imports: [DatePipe, RouterLink, HandleComplete, DropFiles],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <article class="card">
+    <article class="card" [class.focus]="focused()">
       @if (post().boosted_by; as booster) {
         <p class="muted small boost">Boosted by {{ booster.name }}</p>
       }
@@ -25,9 +25,15 @@ import { HandleComplete } from './handle-complete';
             <span class="muted small handle">&#64;{{ post().account.acct }}</span>
           </span>
         </a>
-        <a class="muted time" [href]="post().url" target="_blank" rel="noopener noreferrer">
-          <time [attr.datetime]="post().created_at">{{ post().created_at | date: 'MMM d, h:mm a' }}</time>
-        </a>
+        @if (api.me()) {
+          <a class="muted time" routerLink="/authorize_interaction" [queryParams]="{ uri: post().uri }">
+            <time [attr.datetime]="post().created_at">{{ post().created_at | date: 'MMM d, h:mm a' }}</time>
+          </a>
+        } @else {
+          <a class="muted time" [href]="post().url" target="_blank" rel="noopener noreferrer">
+            <time [attr.datetime]="post().created_at">{{ post().created_at | date: 'MMM d, h:mm a' }}</time>
+          </a>
+        }
       </header>
       @if (post().summary && !shown()) {
         <p>
@@ -87,6 +93,8 @@ import { HandleComplete } from './handle-complete';
 })
 export class RemotePostCard {
   readonly post = input.required<RemotePost>();
+  /** The post a page is about, as opposed to the rest of its thread. */
+  readonly focused = input(false);
   protected readonly api = inject(Api);
   protected readonly mediaTypes = MEDIA_TYPES;
   protected readonly shown = signal(false);

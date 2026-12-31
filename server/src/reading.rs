@@ -35,7 +35,7 @@ fn proxied(url: &str) -> String {
     format!("/proxy/media?u={encoded}")
 }
 
-fn strings(v: &Value) -> Vec<String> {
+pub fn strings(v: &Value) -> Vec<String> {
     match v {
         Value::String(s) => vec![s.clone()],
         Value::Array(items) => items.iter().filter_map(|i| i.as_str().or(i["id"].as_str()).map(str::to_string)).collect(),
@@ -96,6 +96,16 @@ pub fn person(app: &App, uri: &str) -> Value {
     })
 }
 
+/// Whether a post answers one that is here, so it is kept to show in the thread.
+fn continues_a_known_thread(app: &App, object: &Value) -> Result<bool> {
+    let Some(parent) = object["inReplyTo"].as_str() else { return Ok(false) };
+    if let Some(id) = app.local_post_id(parent) {
+        return Ok(app.post(&id)?.is_some());
+    }
+    let db = app.db.lock().unwrap();
+    Ok(db.query_row("SELECT 1 FROM remote_posts WHERE uri = ?1 AND public = 1", params![parent], |_| Ok(())).optional()?.is_some())
+}
+
 /// Local accounts that follow this remote account.
 fn local_followers(app: &App, uri: &str) -> Result<Vec<i64>> {
     let db = app.db.lock().unwrap();
@@ -153,10 +163,11 @@ fn store_note(app: &App, object: &Value, author: &str) -> Result<(String, String
         .collect();
     let looks_like_a_time = |t: &&str| t.len() >= 20 && t.as_bytes()[4] == b'-' && t.as_bytes()[10] == b'T' && t.is_ascii();
     let created_at = object["published"].as_str().filter(looks_like_a_time).map(str::to_string).unwrap_or_else(now);
+    let recipients: Vec<String> = [&object["to"], &object["cc"]].into_iter().flat_map(strings).collect();
     let db = app.db.lock().unwrap();
     db.execute(
-        "INSERT OR REPLACE INTO remote_posts (uri, actor, content, summary, url, created_at, in_reply_to, attachments, fetched_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT OR REPLACE INTO remote_posts (uri, actor, content, summary, url, created_at, in_reply_to, attachments, fetched_at, public)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             uri,
             author,
@@ -166,7 +177,8 @@ fn store_note(app: &App, object: &Value, author: &str) -> Result<(String, String
             created_at,
             object["inReplyTo"].as_str(),
             json!(attachments).to_string(),
-            unix()
+            unix(),
+            is_public(&recipients)
         ],
     )?;
     for a in &attachments {
@@ -222,7 +234,7 @@ pub fn on_activity(app: &App, sender: &str, kind: &str, activity: &Value) -> Res
                     }
                 }
             }
-            if homes.is_empty() && directs.is_empty() {
+            if homes.is_empty() && directs.is_empty() && !(is_public(&recipients) && continues_a_known_thread(app, object)?) {
                 return Ok(());
             }
             let (uri, at) = store_note(app, object, sender)?;
@@ -289,7 +301,7 @@ pub fn on_activity(app: &App, sender: &str, kind: &str, activity: &Value) -> Res
 impl App {
     /// Fetches a document from another server, signed as our first account so that servers
     /// which only answer signed requests answer too.
-    async fn signed_get(&self, uri: &str) -> Result<Value> {
+    pub async fn signed_get(&self, uri: &str) -> Result<Value> {
         let url = safe_url(uri)?;
         let mut req = self.http.get(url.clone()).header("accept", AP_JSON);
         if let Some(me) = self.first_actor()? {
@@ -549,7 +561,7 @@ pub async fn reply(app: &App, me: &LocalActor, post_uri: &str, body: &str, media
 }
 
 /// Adds `liked` and `boosted`, as the signed-in account sees the post.
-fn with_reactions(app: &App, actor_id: i64, mut post: Value) -> Value {
+pub fn with_reactions(app: &App, actor_id: i64, mut post: Value) -> Value {
     let kinds: Vec<String> = {
         let db = app.db.lock().unwrap();
         db.prepare("SELECT kind FROM reactions WHERE actor_id = ?1 AND post_uri = ?2")
@@ -588,11 +600,17 @@ pub async fn reply_to(State(app): State<Arc<App>>, headers: HeaderMap, body: axu
     }
 }
 
-/// Forgets old feed posts, posts nothing points at any more, and raw received activities.
+/// Forgets old feed posts, posts nothing points at any more (the other side of our own
+/// conversations stays), and raw received activities.
 pub fn prune(app: &App) -> Result<()> {
     let db = app.db.lock().unwrap();
     db.execute("DELETE FROM feed WHERE kind = 'home' AND at < ?1", params![crate::iso(unix() - KEEP_DAYS * 86_400)])?;
-    db.execute("DELETE FROM remote_posts WHERE fetched_at < ?1 AND uri NOT IN (SELECT post_uri FROM feed)", params![unix() - 86_400])?;
+    db.execute(
+        "DELETE FROM remote_posts WHERE fetched_at < ?1 AND uri NOT IN (SELECT post_uri FROM feed)
+         AND uri NOT IN (SELECT in_reply_to FROM posts WHERE in_reply_to IS NOT NULL)
+         AND uri NOT IN (SELECT ref FROM interactions WHERE kind = 'reply')",
+        params![unix() - 86_400],
+    )?;
     db.execute("DELETE FROM received WHERE received_at < ?1", params![crate::iso(unix() - 7 * 86_400)])?;
     Ok(())
 }
@@ -693,7 +711,7 @@ fn feed_rows(app: &App, actor_id: i64, kind: &str, before: i64, limit: i64, only
 
 /// What a fetched document is, for `lookup`: a public post is stored and shown, an account
 /// is remembered. `asked` is the address that was fetched.
-fn looked_up(app: &App, asked: &str, doc: &Value) -> Result<(String, String)> {
+pub fn looked_up(app: &App, asked: &str, doc: &Value) -> Result<(String, String)> {
     let id = doc["id"].as_str().context("that address is not a post or an account")?;
     if safe_url(id)?.host_str() != safe_url(asked)?.host_str() {
         bail!("{asked} answered with something from another server");
@@ -721,37 +739,13 @@ fn stored_post(app: &App, uri: &str) -> Result<Value> {
     Ok(post_entity(app, row))
 }
 
-fn remote_parent(app: &App, id: &str) -> Option<String> {
-    app.post(id).ok().flatten().and_then(|p| p.in_reply_to).filter(|uri| app.local_post_id(uri).is_none())
-}
-
-/// The post on another server that a local post replies to: `{uri, post}`, or null when
-/// there is none. The post itself is only given to a signed-in account, and is fetched if
-/// it is not already stored; everyone else gets just its address.
-pub async fn parent(State(app): State<Arc<App>>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>) -> Response {
-    let Some(uri) = remote_parent(&app, &id) else {
-        return axum::Json(Value::Null).into_response();
-    };
-    let mut post = Value::Null;
-    if let Ok(me) = api::authenticate(&app, &headers) {
-        let mut stored = stored_post(&app, &uri).ok();
-        if stored.is_none() {
-            if let Ok(doc) = app.signed_get(&uri).await {
-                if let Ok((kind, found)) = looked_up(&app, &uri, &doc) {
-                    if kind == "post" {
-                        if let Some(author) = strings(&doc["attributedTo"]).first() {
-                            let _ = app.remote_actor(author, false).await;
-                        }
-                        stored = stored_post(&app, &found).ok();
-                    }
-                }
-            }
-        }
-        if let Some(found) = stored {
-            post = with_reactions(&app, me.id, found);
-        }
+/// A stored post that anyone may see, or nothing.
+pub fn public_post(app: &App, uri: &str) -> Result<Option<Value>> {
+    let public = app.db.lock().unwrap().query_row("SELECT public FROM remote_posts WHERE uri = ?1", params![uri], |r| r.get::<_, bool>(0)).optional()?;
+    if public != Some(true) {
+        return Ok(None);
     }
-    axum::Json(json!({ "uri": uri, "post": post })).into_response()
+    stored_post(app, uri).map(Some)
 }
 
 /// Opens a post or an account by its address, as other sites link to it with `?uri=`.
@@ -1113,20 +1107,6 @@ mod tests {
         assert_eq!(feed_of(&app, alice.id, "home").len(), 2);
         on_activity(&app, STAR, "Delete", &json!({ "type": "Delete", "actor": STAR, "object": { "id": "https://far.example/p/1", "type": "Tombstone" } })).unwrap();
         assert_eq!(feed_of(&app, alice.id, "home").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn only_a_reply_to_another_server_has_a_remote_parent() {
-        let (app, alice) = test_app();
-        know(&app, STAR, "star");
-        let theirs = "https://far.example/p/30";
-        let first = app.publish(&alice, crate::NewPost { text: "hello".into(), ..Default::default() }).await.unwrap();
-        let own = app.publish(&alice, crate::NewPost { text: "more".into(), in_reply_to_id: Some(first.0.id.clone()), ..Default::default() }).await.unwrap();
-        let reply = crate::NewPost { text: "hi".into(), reply_to_remote: Some((theirs.into(), STAR.into(), "star@far.example".into(), STAR.into())), ..Default::default() };
-        let reply = app.publish(&alice, reply).await.unwrap();
-        assert_eq!(remote_parent(&app, &reply.0.id).as_deref(), Some(theirs));
-        assert_eq!(remote_parent(&app, &first.0.id), None);
-        assert_eq!(remote_parent(&app, &own.0.id), None, "a thread of your own posts has no remote parent");
     }
 
     #[test]

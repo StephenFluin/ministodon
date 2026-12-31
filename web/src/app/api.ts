@@ -98,6 +98,7 @@ export interface Status {
   id: string;
   created_at: string;
   in_reply_to_id: string | null;
+  uri: string;
   url: string;
   content: string;
   replies_count: number;
@@ -143,6 +144,14 @@ export type Lookup =
   | { kind: 'post'; post: RemotePost }
   | { kind: 'account'; account: Person; following: string | null }
   | { kind: 'local'; path: string };
+
+export type ThreadItem = { kind: 'local'; status: Status } | { kind: 'remote'; post: RemotePost } | { kind: 'link'; uri: string };
+
+/** The conversation around a post, each list in reading order. */
+export interface Thread {
+  above: ThreadItem[];
+  below: ThreadItem[];
+}
 
 export interface Message {
   id: string;
@@ -294,12 +303,9 @@ export class Api {
   status(id: string): Promise<Status> {
     return this.call(`/api/v1/statuses/${id}`);
   }
-  /** The post on another server that a post here replies to, if any. */
-  parent(id: string): Promise<{ uri: string; post: RemotePost | null } | null> {
-    return this.call(`/api/ministodon/parent/${id}`);
-  }
-  context(id: string): Promise<{ ancestors: Status[]; descendants: Status[] }> {
-    return this.call(`/api/v1/statuses/${id}/context`);
+  /** What a post answers and the answers to it, from this server and others. */
+  thread(uri: string): Promise<Thread> {
+    return this.call(`/api/ministodon/thread?uri=${encodeURIComponent(uri)}`);
   }
 
   async upload(file: File, description: string): Promise<Media> {
