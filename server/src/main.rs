@@ -1225,7 +1225,11 @@ fn handle_activity(app: &App, remote: &RemoteActor, kind: &str, activity: &Value
         }
         _ => {}
     }
-    // Posts, boosts, likes and replies are also kept whole, for the reading side to use.
+    // Posts and boosts are also kept whole for a week, so a feed or notifications can be filled
+    // in from them later. Nothing else is: video servers report every view and download.
+    if !["Create", "Announce"].contains(&kind) {
+        return Ok(());
+    }
     app.db.lock().unwrap().execute(
         "INSERT OR IGNORE INTO received (activity_id, actor, type, body, received_at) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![activity["id"].as_str(), remote.uri, kind, activity.to_string(), now()],

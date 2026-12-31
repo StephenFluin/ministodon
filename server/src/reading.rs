@@ -612,7 +612,7 @@ pub fn prune(app: &App) -> Result<()> {
          AND uri NOT IN (SELECT uri FROM notices)",
         params![unix() - 86_400],
     )?;
-    db.execute("DELETE FROM received WHERE received_at < ?1", params![crate::iso(unix() - 7 * 86_400)])?;
+    db.execute("DELETE FROM received WHERE received_at < ?1 OR type NOT IN ('Create', 'Announce')", params![crate::iso(unix() - 7 * 86_400)])?;
     Ok(())
 }
 

@@ -248,6 +248,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_posts_and_boosts_are_kept_whole() {
+        let (app, _alice) = test_app();
+        let star = RemoteActor { uri: STAR.into(), public_pem: String::new(), inbox: "https://far.example/inbox".into(), url: STAR.into() };
+        for kind in ["View", "Download", "Update", "Announce", "Create"] {
+            let activity = json!({ "id": format!("https://far.example/{kind}"), "type": kind, "actor": STAR, "object": "https://far.example/v/1" });
+            handle_activity(&app, &star, kind, &activity).unwrap();
+        }
+        let kept = || -> Vec<String> {
+            let db = app.db.lock().unwrap();
+            let mut q = db.prepare("SELECT type FROM received ORDER BY type").unwrap();
+            let rows = q.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            rows
+        };
+        assert_eq!(kept(), ["Announce", "Create"]);
+        // Copies saved by earlier versions are cleared too.
+        app.db.lock().unwrap().execute("INSERT INTO received (activity_id, actor, type, body, received_at) VALUES ('x', '', 'View', '{}', ?1)", params![now()]).unwrap();
+        reading::prune(&app).unwrap();
+        assert_eq!(kept(), ["Announce", "Create"]);
+    }
+
+    #[tokio::test]
     async fn accounts_here_notice_each_other_and_the_past_is_filled_in_as_seen() {
         let (app, alice) = test_app();
         app.db.lock().unwrap().execute("INSERT INTO actors (username, name, private_pem, public_pem, created_at) SELECT 'bob', 'Bob', private_pem, public_pem, created_at FROM actors", []).unwrap();
