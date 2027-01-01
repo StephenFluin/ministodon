@@ -46,6 +46,7 @@ Mastodon apps) or [Mastodon](https://joinmastodon.org/) itself.
   and password, or with Google. One browser can be signed in to several accounts and switch
   between them. An admin page covers accounts, sign-in, tokens, followers and deliveries.
   Visitors without an account here can follow, reply, boost and like through their own server.
+  Links to sites the admin has listed show a preview card, read when a post is first viewed.
   Pages carry title and link-preview tags without server-side rendering.
 - **API.** The part of Mastodon's API a posting tool needs: `verify_credentials`, media
   upload, create and read statuses (with `in_reply_to_id`, `media_ids`, `poll`), account
@@ -121,7 +122,7 @@ installs it on a server of yours.
 
 - `server/`: Rust, [axum](https://github.com/tokio-rs/axum), SQLite through rusqlite.
   `main.rs` holds storage, federation and the command line; `api.rs` the Mastodon-shaped
-  API and password sign-in; `admin.rs` Google sign-in and the admin API; `sig.rs` HTTP signatures; `text.rs` turning post text into HTML.
+  API and password sign-in; `admin.rs` Google sign-in and the admin API; `cards.rs` link previews; `sig.rs` HTTP signatures; `text.rs` turning post text into HTML.
 - `web/`: Angular, client-rendered, no SSR. About 70 KB over the wire.
 - `tools/`: the Mastodon export tool.
 - `deploy/`: the installer, systemd units, backup and update scripts, proxy examples.

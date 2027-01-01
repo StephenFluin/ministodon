@@ -24,7 +24,7 @@ fn host_of(uri: &str) -> String {
 
 /// The address pictures from other servers are shown from: this server fetches them, so a
 /// reader's browser never talks to the other server.
-fn proxied(url: &str) -> String {
+pub fn proxied(url: &str) -> String {
     if url.is_empty() {
         return String::new();
     }
@@ -612,6 +612,7 @@ pub fn prune(app: &App) -> Result<()> {
          AND uri NOT IN (SELECT uri FROM notices)",
         params![unix() - 86_400],
     )?;
+    db.execute("DELETE FROM cards WHERE fetched_at < ?1", params![unix() - crate::cards::KEEP])?;
     db.execute("DELETE FROM received WHERE received_at < ?1 OR type NOT IN ('Create', 'Announce')", params![crate::iso(unix() - 7 * 86_400)])?;
     Ok(())
 }
@@ -687,11 +688,13 @@ fn post_entity(app: &App, row: Row) -> Value {
         .into_iter()
         .map(|a| json!({ "url": proxied(a["url"].as_str().unwrap_or("")), "type": a["type"], "description": a["description"] }))
         .collect();
-    json!({
+    let mut post = json!({
         "id": id.to_string(), "uri": uri, "url": url, "content": content, "summary": summary, "created_at": created_at,
         "in_reply_to": in_reply_to, "attachments": attachments, "account": person(app, &author),
         "boosted_by": if boosted_by.is_empty() { Value::Null } else { person(app, &boosted_by) },
-    })
+    });
+    crate::cards::add_to(app, &mut post, &content, !attachments.is_empty());
+    post
 }
 
 fn feed_rows(app: &App, actor_id: i64, kind: &str, before: i64, limit: i64, only_from: Option<&str>) -> Result<Vec<Row>> {

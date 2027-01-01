@@ -6,6 +6,7 @@
 
 mod admin;
 mod api;
+mod cards;
 mod import;
 mod interact;
 mod notices;
@@ -145,6 +146,11 @@ const MIGRATIONS: &[&str] = &[
        id INTEGER PRIMARY KEY AUTOINCREMENT, actor_id INTEGER NOT NULL, kind TEXT NOT NULL, who TEXT NOT NULL,
        post_id TEXT NOT NULL, uri TEXT NOT NULL, at TEXT NOT NULL, UNIQUE (actor_id, kind, who, post_id, uri));
      ALTER TABLE actors ADD COLUMN notices_seen INTEGER NOT NULL DEFAULT 0;",
+    // Link previews: the sites they are made for, and what was read. A page that had nothing
+    // to show is kept with an empty title.
+    "CREATE TABLE preview_sites (host TEXT PRIMARY KEY);
+     CREATE TABLE cards (
+       url TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, image TEXT NOT NULL, fetched_at INTEGER NOT NULL);",
 ];
 
 struct App {
@@ -1388,6 +1394,7 @@ async fn serve(app: Arc<App>) -> Result<()> {
         .route("/api/ministodon/handles", get(reading::handles))
         .route("/api/ministodon/lookup", get(reading::lookup))
         .route("/api/ministodon/interact", get(interact::interact))
+        .route("/api/ministodon/card", get(cards::card))
         .route("/api/ministodon/thread", get(thread::thread))
         .route("/api/ministodon/notices", get(notices::list))
         .route("/api/ministodon/notices/unread", get(notices::unread))
@@ -1466,6 +1473,8 @@ const USAGE: &str = "usage:
   ministodon queue                             pending and failed deliveries
   ministodon notify <username> <email|off>     email about direct messages and replies
   ministodon follow <username> <user@domain>   follow an account on another server
+  ministodon previews list                     sites whose links show a preview; also:
+                                               previews add <site>..., previews remove <site>
   ministodon feed backfill                     put already-received posts into feeds (after an import)
   ministodon import <export folder>            accounts, followers, posts and media from another
                                                server (see docs/migrating.md); safe to repeat
@@ -1529,6 +1538,17 @@ async fn run(args: Vec<String>) -> Result<()> {
             let token = app.issue_token(actor.id, &label)?;
             println!("{token}");
         }
+        ["previews", "list"] => {
+            for site in cards::sites(&app)? {
+                println!("{site}");
+            }
+        }
+        ["previews", "add", typed @ ..] if !typed.is_empty() => {
+            for site in typed {
+                println!("{}", cards::add_site(&app, site)?);
+            }
+        }
+        ["previews", "remove", site] => cards::remove_site(&app, site)?,
         ["token", "list"] => {
             let db = app.db.lock().unwrap();
             let mut q = db.prepare("SELECT a.username, t.label, t.created_at FROM tokens t JOIN actors a ON a.id = t.actor_id ORDER BY t.created_at")?;

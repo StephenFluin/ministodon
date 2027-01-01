@@ -4,12 +4,13 @@ import { RouterLink } from '@angular/router';
 import { Api, RemotePost } from './api';
 import { DropFiles, MEDIA_TYPES } from './drop-files';
 import { HandleComplete } from './handle-complete';
+import { LinkCard } from './link-card';
 import { VisitorActions } from './interact';
 
 /** A post from another server, with reply, boost and like for the signed-in account. */
 @Component({
   selector: 'app-remote-post',
-  imports: [DatePipe, RouterLink, HandleComplete, DropFiles, VisitorActions],
+  imports: [DatePipe, RouterLink, HandleComplete, DropFiles, VisitorActions, LinkCard],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <article class="card" [class.focus]="focused()">
@@ -55,6 +56,9 @@ import { VisitorActions } from './interact';
               }
             }
           </div>
+        }
+        @if (post().card || post().card_waiting) {
+          <app-link-card [uri]="post().uri" [card]="post().card" [waiting]="post().card_waiting" />
         }
       }
       @if (api.me()) {

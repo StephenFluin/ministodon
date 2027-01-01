@@ -103,6 +103,13 @@ sudo ministodon actor list
 sudo ministodon password set alice
 ```
 
+Link previews are only made for sites on a list, which starts empty. A site stands for its
+subdomains too:
+
+```bash
+sudo ministodon previews add github.com youtube.com
+```
+
 Everything in this section can also be done on the Admin page by an admin account
 (`sudo ministodon admin grant alice`).
 

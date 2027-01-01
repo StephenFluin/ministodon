@@ -271,6 +271,7 @@ pub fn set_admin(app: &App, actor_id: i64, admin: bool, keep_one: bool) -> Resul
 }
 
 fn overview_json(app: &App) -> Result<Value> {
+    let preview_sites = crate::cards::sites(app)?;
     let db = app.db.lock().unwrap();
     let list = |sql: &str, id: i64| -> Result<Vec<Value>> {
         let mut q = db.prepare(sql)?;
@@ -307,6 +308,7 @@ fn overview_json(app: &App) -> Result<Value> {
         "delivery": std::env::var("MINISTODON_DELIVERY").map(|v| v != "off").unwrap_or(true),
         "accounts": accounts,
         "queue": { "waiting": waiting, "servers": servers },
+        "preview_sites": preview_sites,
     }))
 }
 
@@ -491,6 +493,13 @@ fn act(app: &App, me: &crate::LocalActor, req: &Value) -> Result<Value> {
     }
     if action == "forget_server" {
         return forget_server(app, text("host")?);
+    }
+    if action == "add_preview_site" {
+        return Ok(json!({ "site": crate::cards::add_site(app, text("site")?)? }));
+    }
+    if action == "remove_preview_site" {
+        crate::cards::remove_site(app, text("site")?)?;
+        return Ok(json!({}));
     }
     let id: i64 = text("account")?.parse().context("which account?")?;
     let account = app.actor_where("id = ?1", params![id])?.ok_or_else(|| anyhow!("there is no such account"))?;

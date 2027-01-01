@@ -78,6 +78,8 @@ export interface AdminOverview {
   delivery: boolean;
   accounts: AdminAccount[];
   queue: { waiting: number; servers: FailingServer[] };
+  /** Sites whose links show a preview. */
+  preview_sites: string[];
 }
 
 export interface Media {
@@ -96,6 +98,15 @@ export interface Poll {
   options: { title: string; votes_count: number }[];
 }
 
+/** What a page a post links to says about itself. */
+export interface LinkPreview {
+  url: string;
+  title: string;
+  description: string;
+  provider_name: string;
+  image: string | null;
+}
+
 export interface Status {
   id: string;
   created_at: string;
@@ -109,6 +120,9 @@ export interface Status {
   account: Account;
   media_attachments: Media[];
   poll: Poll | null;
+  card: LinkPreview | null;
+  /** The server would read the linked page if asked with `card()`. */
+  card_waiting: boolean;
 }
 
 /** An account on any server, as the reading side shows it. */
@@ -139,6 +153,8 @@ export interface RemotePost {
   liked?: boolean;
   boosted?: boolean;
   attachments: { url: string; type: string; description: string }[];
+  card: LinkPreview | null;
+  card_waiting: boolean;
 }
 
 /** What an address from another site turned out to be. */
@@ -319,6 +335,10 @@ export class Api {
   }
   status(id: string): Promise<Status> {
     return this.call(`/api/v1/statuses/${id}`);
+  }
+  /** Has the server read the page a post links to. */
+  card(uri: string): Promise<{ card: LinkPreview | null }> {
+    return this.call(`/api/ministodon/card?uri=${encodeURIComponent(uri)}`);
   }
   /** What a post answers and the answers to it, from this server and others. */
   thread(uri: string): Promise<Thread> {

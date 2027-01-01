@@ -152,7 +152,7 @@ pub fn status_entity(app: &App, p: &Post) -> Result<Value> {
         Some(id) => app.post(id)?.map(|parent| parent.actor_id.to_string()),
         None => None,
     };
-    Ok(json!({
+    let mut status = json!({
         "id": p.id,
         "created_at": api_time(&p.created_at),
         "edited_at": null,
@@ -180,9 +180,10 @@ pub fn status_entity(app: &App, p: &Post) -> Result<Value> {
         "mentions": mentions,
         "tags": hashtags,
         "emojis": [],
-        "card": null,
         "poll": poll,
-    }))
+    });
+    crate::cards::add_to(app, &mut status, &p.content, !media.is_empty());
+    Ok(status)
 }
 
 pub async fn verify_credentials(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {

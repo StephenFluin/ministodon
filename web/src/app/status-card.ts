@@ -3,12 +3,13 @@ import { ChangeDetectionStrategy, Component, computed, inject, input } from '@an
 import { RouterLink } from '@angular/router';
 import { Api, Status } from './api';
 import { VisitorActions } from './interact';
+import { LinkCard } from './link-card';
 import { mediaSrc } from './media';
 
 /** One post: text, images, poll results, and the counts other servers have sent back. */
 @Component({
   selector: 'app-status-card',
-  imports: [RouterLink, DatePipe, VisitorActions],
+  imports: [RouterLink, DatePipe, VisitorActions, LinkCard],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <article class="card" [class.focus]="focused()">
@@ -34,6 +35,9 @@ import { mediaSrc } from './media';
             </a>
           }
         </div>
+      }
+      @if (status().card || status().card_waiting) {
+        <app-link-card [uri]="status().uri" [card]="status().card" [waiting]="status().card_waiting" />
       }
       @if (status().poll; as poll) {
         <ul class="poll">

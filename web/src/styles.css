@@ -117,3 +117,8 @@ dialog::backdrop { background: rgb(0 0 0 / 0.45); }
 dialog form { padding: 1.25rem; }
 dialog h2, dialog p { margin: 0; overflow-wrap: anywhere; }
 .choices { display: flex; justify-content: flex-end; gap: 0.75rem; margin-top: 0.5rem; }
+.link-card { display: flex; margin: 0.5rem 0; border: 1px solid var(--line); border-radius: 0.5rem; overflow: hidden; color: var(--text); text-decoration: none; }
+.link-card:hover strong { text-decoration: underline; }
+.link-card img { width: 9rem; min-height: 6rem; object-fit: cover; flex: none; align-self: stretch; background: var(--line); }
+.link-card > span { display: grid; align-content: center; gap: 0.15rem; padding: 0.6rem 0.8rem; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 30rem) { .link-card img { width: 6rem; } }

@@ -116,6 +116,21 @@ import { AdminAccount, AdminOverview, Api, ApiError, FailingServer } from '../ap
         <button type="submit" [disabled]="busy()">Create account</button>
       </form>
 
+      <h2>Link previews</h2>
+      @for (site of d.preview_sites; track site) {
+        <p class="line">
+          <span>{{ site }}</span>
+          <button type="button" class="link" [attr.aria-label]="'Remove ' + site" [disabled]="busy()" (click)="run('remove_preview_site', null, { site }, 'Removed ' + site)">Remove</button>
+        </p>
+      } @empty {
+        <p class="muted small">None.</p>
+      }
+      <form class="inline" (submit)="$event.preventDefault(); run('add_preview_site', null, { site: site.value }, 'Added ' + site.value, site)">
+        <label for="preview-site">Site</label>
+        <input id="preview-site" #site type="text" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="example.com" required />
+        <button type="submit" [disabled]="busy()">Add</button>
+      </form>
+
       <h2>Deliveries</h2>
       <p>{{ d.queue.waiting }} waiting to be sent.</p>
       @for (q of d.queue.servers; track q.host) {
